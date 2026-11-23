@@ -1,7 +1,9 @@
-"""Tell Meta when a brand-new number actually texts TanyaTalk (Conversions API "Lead").
+"""Tell Meta when someone who came from an ad actually texts TanyaTalk (Conversions API "Lead").
 
 The site's StartIMessage event only counts taps on "Text TanyaTalk"; many people never hit send.
-This reports the real thing, so ads can be judged (and later optimized) on conversations.
+Ad visitors' prefilled text carries a ref code ("hey tanya (ref 7KQ2M)") that the site registered with
+the bot along with the ad click id (fbc). Only a brand-new number whose first text has a known code is
+reported, so referrals, coaching clients and other non-ad texters never reach Meta.
 
 Off unless META_PIXEL_ID and META_CAPI_TOKEN are set. META_TEST_EVENT_CODE (optional) sends events
 to Events Manager -> Test events instead of counting them. The token is never logged.
@@ -46,29 +48,49 @@ def phone_digits(phone: str) -> str:
     return digits
 
 
-def build_lead_event(phone: str, phone_hash: str, now: float | None = None) -> dict:
+REF_CODE_RE = re.compile(r"\s*\(?\bref[:\s]+([2-9A-HJ-NP-Z]{5})\b\)?", re.IGNORECASE)
+
+
+def extract_ref_code(text: str) -> tuple[str | None, str]:
+    """('7KQ2M', 'hey tanya') from 'hey tanya (ref 7KQ2M)'. No code -> (None, text unchanged)."""
+    m = REF_CODE_RE.search(text or "")
+    if not m:
+        return None, text
+    cleaned = (text[: m.start()] + text[m.end():]).strip()
+    return m.group(1).upper(), cleaned
+
+
+def build_lead_event(phone: str, phone_hash: str, click: dict, now: float | None = None) -> dict:
+    """A website Lead tied to the ad click that started it (fbc = Meta's click id)."""
     digits = phone_digits(phone)
-    user_data: dict = {"ph": [_sha256(digits)]}
+    user_data: dict = {"ph": [_sha256(digits)], "fbc": click["fbc"]}
     if len(digits) == 11 and digits.startswith("1"):
         user_data["country"] = [_sha256("us")]
+    if click.get("fbp"):
+        user_data["fbp"] = click["fbp"]
+    if click.get("ip"):
+        user_data["client_ip_address"] = click["ip"]
+    if click.get("user_agent"):
+        user_data["client_user_agent"] = click["user_agent"]
     return {
         "event_name": "Lead",
         "event_time": int(now if now is not None else time.time()),
         # Same id for the same number, so a retry can never count twice on Meta's side.
         "event_id": f"lead-{phone_hash[:32]}",
-        "action_source": "other",
+        "action_source": "website",
+        "event_source_url": click.get("url") or "https://tanya-talk.com/",
         "user_data": user_data,
         "custom_data": {"lead_source": "imessage_text"},
     }
 
 
-async def send_lead(phone: str, phone_hash: str, *, transport: httpx.AsyncBaseTransport | None = None) -> bool:
+async def send_lead(phone: str, phone_hash: str, click: dict, *, transport: httpx.AsyncBaseTransport | None = None) -> bool:
     """POST one Lead event. Returns True when Meta accepted it. Never raises."""
     pixel_id, token, test_code = _config()
     if not (pixel_id and token):
         return False
     # Token goes in the body, not the URL, so no request log can ever capture it.
-    payload: dict = {"data": [build_lead_event(phone, phone_hash)], "access_token": token}
+    payload: dict = {"data": [build_lead_event(phone, phone_hash, click)], "access_token": token}
     if test_code:
         payload["test_event_code"] = test_code
     try:

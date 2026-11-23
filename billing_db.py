@@ -90,6 +90,15 @@ async def init_db() -> None:
                     phone_hash TEXT PRIMARY KEY,
                     sent_at    TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ad_clicks (
+                    code       TEXT PRIMARY KEY,
+                    fbc        TEXT NOT NULL,
+                    fbp        TEXT,
+                    ip         TEXT,
+                    user_agent TEXT,
+                    url        TEXT,
+                    created_at TEXT NOT NULL
+                );
             """)
             await db.commit()
             # Add expires_at column if upgrading from older schema
@@ -552,6 +561,32 @@ async def claim_meta_lead(phone_hash: str) -> bool:
         )
         await db.commit()
         return cur.rowcount == 1
+
+
+async def save_ad_click(code: str, fbc: str, fbp: str | None, ip: str | None, user_agent: str | None, url: str | None) -> None:
+    """Remember an ad visitor's "Text TanyaTalk" tap by its ref code. Rows older than 7 days are dropped."""
+    async with _conn() as db:
+        await db.execute("DELETE FROM ad_clicks WHERE created_at < datetime('now', '-7 days')")
+        await db.execute(
+            "INSERT OR REPLACE INTO ad_clicks (code, fbc, fbp, ip, user_agent, url, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+            (code, fbc, fbp, ip, user_agent, url),
+        )
+        await db.commit()
+
+
+async def get_ad_click(code: str) -> dict | None:
+    """The ad click for this ref code if it is under 7 days old, else None."""
+    async with _conn() as db:
+        async with db.execute(
+            "SELECT fbc, fbp, ip, user_agent, url, created_at FROM ad_clicks "
+            "WHERE code = ? AND created_at >= datetime('now', '-7 days')",
+            (code,),
+        ) as cur:
+            row = await cur.fetchone()
+    if not row:
+        return None
+    return dict(zip(("fbc", "fbp", "ip", "user_agent", "url", "created_at"), row))
 
 
 async def record_new_user_onboard(phone_hash: str) -> None:

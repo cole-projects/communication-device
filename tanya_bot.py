@@ -1825,14 +1825,22 @@ def _session_one_completed_on_disk(phone_hash: str) -> bool:
         return False
 
 
-async def report_new_texter_to_meta(phone: str, phone_hash: str) -> None:
-    """Send Meta one Lead per brand-new number. No-op unless META_PIXEL_ID + META_CAPI_TOKEN are set."""
+async def report_ad_text_to_meta(phone: str, phone_hash: str, code: str, was_new: bool) -> None:
+    """One Meta Lead when a brand-new number's first text carries a ref code from an ad click.
+
+    No code, unknown/expired code, or a number that has texted before -> nothing is sent.
+    No-op unless META_PIXEL_ID + META_CAPI_TOKEN are set.
+    """
     try:
-        if not meta_capi.enabled():
+        if not was_new or not meta_capi.enabled():
+            return
+        click = await billing_db.get_ad_click(code)
+        if not click or not click.get("fbc"):
+            logger.info("Ref code %s on first text from %s has no ad click on file; no Meta Lead", code, phone_hash[:12])
             return
         if not await billing_db.claim_meta_lead(phone_hash):
             return
-        await meta_capi.send_lead(phone, phone_hash)
+        await meta_capi.send_lead(phone, phone_hash, click)
     except Exception:
         logger.warning("Meta Lead report failed for %s", phone_hash[:12], exc_info=True)
 
@@ -4314,9 +4322,6 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
 
             if not is_ret:
                 if not awaiting_contact_save.get(phone):
-                    # First text ever from this number -> tell Meta (real conversation, not a button tap).
-                    if await billing_db.get_onboarded_at(ph) is None:
-                        asyncio.create_task(report_new_texter_to_meta(phone, ph))
                     # Claim slot, send vCard, then respond immediately.
                     if not await billing_db.try_claim_new_user_slot(ph, DAILY_NEW_USER_CAP):
                         cap_msg = build_daily_cap_message()
@@ -5203,12 +5208,46 @@ async def blooio_webhook_endpoint(request: Request) -> Response:
         return Response(status_code=200)
     if phone and not is_group:
         if text:
+            # Ad visitors' prefilled text carries "(ref XXXXX)": report it to Meta, hide it from Tanya.
+            ref_code, text = meta_capi.extract_ref_code(text)
+            if ref_code:
+                ph_ref = phone_to_hash(phone)
+                was_new = await billing_db.get_onboarded_at(ph_ref) is None
+                asyncio.ensure_future(report_ad_text_to_meta(normalize_phone(phone), ph_ref, ref_code, was_new))
+                text = text or "hey tanya"
             asyncio.ensure_future(handle_inbound_message(phone, text))
         else:
             # No text — voice note or media attachment. Route through session logic
             # so the system prompt's voice note redirect fires in the right context.
             asyncio.ensure_future(handle_inbound_message(phone, "[voice note]"))
     return Response(status_code=200)
+
+
+_AD_CLICK_CODE_RE = re.compile(r"^[2-9A-HJ-NP-Z]{5}$")
+
+
+@_fastapi_app.post("/meta/ad-click")
+async def meta_ad_click_endpoint(request: Request) -> Response:
+    """tanya-talk.com registers an ad visitor's tap: ref code -> Meta click id. Shared-secret protected."""
+    secret = os.getenv("AD_CLICK_SECRET", "")
+    if not secret:
+        return Response(status_code=404)
+    if not hmac.compare_digest(request.headers.get("X-Click-Secret", ""), secret):
+        return Response(status_code=401)
+    try:
+        body = json.loads(await request.body())
+    except Exception:
+        return Response(status_code=400)
+    code = str(body.get("code") or "").upper()
+    fbc = str(body.get("fbc") or "")[:500]
+    if not _AD_CLICK_CODE_RE.match(code) or not fbc.startswith("fb."):
+        return Response(status_code=400)
+    clip = lambda v, n: (str(v)[:n] if v else None)
+    await billing_db.save_ad_click(
+        code, fbc, clip(body.get("fbp"), 200), clip(body.get("ip"), 64), clip(body.get("user_agent"), 500), clip(body.get("url"), 500)
+    )
+    logger.info("Ad click registered for ref code %s", code)
+    return Response(status_code=204)
 
 
 @_fastapi_app.post("/stripe/webhook")
