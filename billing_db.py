@@ -86,6 +86,10 @@ async def init_db() -> None:
                     phone_hash  TEXT PRIMARY KEY,
                     customer_id TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS meta_leads (
+                    phone_hash TEXT PRIMARY KEY,
+                    sent_at    TEXT NOT NULL
+                );
             """)
             await db.commit()
             # Add expires_at column if upgrading from older schema
@@ -537,6 +541,17 @@ async def try_claim_new_user_slot(phone_hash: str, cap: int) -> bool:
         except Exception:
             await db.rollback()
             raise
+
+
+async def claim_meta_lead(phone_hash: str) -> bool:
+    """True only the first time for this phone hash: each number is reported to Meta at most once."""
+    async with _conn() as db:
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO meta_leads (phone_hash, sent_at) VALUES (?, datetime('now'))",
+            (phone_hash,),
+        )
+        await db.commit()
+        return cur.rowcount == 1
 
 
 async def record_new_user_onboard(phone_hash: str) -> None:

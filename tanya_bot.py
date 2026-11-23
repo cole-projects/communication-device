@@ -28,6 +28,7 @@ import httpx
 
 import tanya_followup
 import billing_db
+import meta_capi
 
 load_dotenv()
 
@@ -1822,6 +1823,18 @@ def _session_one_completed_on_disk(phone_hash: str) -> bool:
         return "<!-- session:closed -->" in session_file.read_text(encoding="utf-8")
     except OSError:
         return False
+
+
+async def report_new_texter_to_meta(phone: str, phone_hash: str) -> None:
+    """Send Meta one Lead per brand-new number. No-op unless META_PIXEL_ID + META_CAPI_TOKEN are set."""
+    try:
+        if not meta_capi.enabled():
+            return
+        if not await billing_db.claim_meta_lead(phone_hash):
+            return
+        await meta_capi.send_lead(phone, phone_hash)
+    except Exception:
+        logger.warning("Meta Lead report failed for %s", phone_hash[:12], exc_info=True)
 
 
 def is_returning_client(phone_hash: str) -> bool:
@@ -4301,6 +4314,9 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
 
             if not is_ret:
                 if not awaiting_contact_save.get(phone):
+                    # First text ever from this number -> tell Meta (real conversation, not a button tap).
+                    if await billing_db.get_onboarded_at(ph) is None:
+                        asyncio.create_task(report_new_texter_to_meta(phone, ph))
                     # Claim slot, send vCard, then respond immediately.
                     if not await billing_db.try_claim_new_user_slot(ph, DAILY_NEW_USER_CAP):
                         cap_msg = build_daily_cap_message()
