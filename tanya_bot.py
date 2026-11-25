@@ -355,6 +355,13 @@ DELETE_CONFIRMED_MESSAGE = (
 DELETE_CANCELLED_MESSAGE = (
     "Nothing touched. I'm still here whenever you need me."
 )
+DELETE_ASK_AGAIN_MESSAGE = (
+    "Just reply yes and I'll delete everything, or no and I'll keep it all."
+)
+DELETE_LEFT_ALONE_MESSAGE = (
+    "I'll leave everything as it is. If you ever want it deleted, just text \"delete my data\"."
+)
+DELETE_ASKED_AGAIN = 2  # awaiting_delete_confirmation value after the one re-ask
 
 # Daily new-user onboarding cap — configurable via env var.
 DAILY_NEW_USER_CAP = int(os.getenv("DAILY_NEW_USER_CAP", "50"))
@@ -3793,6 +3800,14 @@ async def classify_delete_confirmation_intent(user_text: str) -> str:
         return "affirmative"
     if _clean in _NO:
         return "negative"
+    # "Yes!!", "yes 👍", "Yes please delete it", "sí", "no thanks": decide on the words alone.
+    words = re.findall(r"[a-záéíóúñ']+", _clean)
+    yes_words = {"yes", "yeah", "yep", "yup", "ya", "yea", "sure", "ok", "okay", "si", "sí", "confirm", "confirmed"}
+    no_words = {"no", "nope", "nah", "don't", "dont", "not", "cancel", "stop", "keep", "wait", "never"}
+    if words and words[0] in yes_words and not any(w in no_words for w in words):
+        return "affirmative"
+    if words and words[0] in no_words and not any(w in yes_words for w in words[1:]):
+        return "negative"
 
     system = (
         "A client was asked to confirm they want all their data permanently deleted. "
@@ -3873,9 +3888,24 @@ async def delete_client_data(phone: str) -> None:
 
     ph = phone_to_hash(phone)
 
-    # End any live session cleanly first (writes transcript, clears state).
-    if phone in conversations:
-        await end_session(phone)
+    # Stop the live session WITHOUT the usual end-of-session writes: those ask Claude for a
+    # profile update and follow-up notes and would write fresh files about the client right
+    # before (or, from the retry queue, after) deleting them.
+    timer = timeout_tasks.get(phone)
+    if timer is not None and not timer.done():
+        timer.cancel()
+    for task_map in (_active_coaching_tasks, _debounce_tasks, _typing_tasks):
+        t = task_map.get(phone)
+        if t is not None and t is not asyncio.current_task() and not t.done():
+            t.cancel()
+    _clear_session_memory(phone)
+    jobs = _load_pending_finalizes()
+    kept = {k: v for k, v in jobs.items() if v.get("ph") != ph and v.get("phone") != phone}
+    if len(kept) != len(jobs):
+        _save_pending_finalizes(kept)
+    checkpoints = _load_onboarding_checkpoints()
+    if checkpoints.pop(ph, None) is not None:
+        _save_onboarding_checkpoints(checkpoints)
 
     # Rename session folder and profile file to unguessable names so the bot
     # can never find them again (treats the user as brand-new on return).
@@ -4776,9 +4806,17 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
         elif intent == "negative":
             awaiting_delete_confirmation.pop(phone, None)
             await blooio_send_message(phone, DELETE_CANCELLED_MESSAGE)
+        elif awaiting_delete_confirmation.get(phone) == DELETE_ASKED_AGAIN:
+            # Second unclear reply in a row: drop the delete flow instead of asking forever
+            # (May 2026: a client got the same question 12 times), and treat this text normally.
+            awaiting_delete_confirmation.pop(phone, None)
+            await blooio_send_message(phone, DELETE_LEFT_ALONE_MESSAGE)
         else:
-            await blooio_send_message(phone, "Just want to make sure — do you want me to delete everything?")
-        return
+            awaiting_delete_confirmation[phone] = DELETE_ASKED_AGAIN
+            await blooio_send_message(phone, DELETE_ASK_AGAIN_MESSAGE)
+            return
+        if intent in ("affirmative", "negative"):
+            return
 
     # Session end check runs first — before cancel/delete AI — so "done session" etc.
     # never reaches the cancellation classifier.
