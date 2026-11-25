@@ -527,8 +527,29 @@ async def _blooio_post(url: str, payload: dict, *, label: str = "send", idempote
     logger.error("Blooio %s failed after 2 attempts", label)
 
 
+def _mark_reply_committed(phone: str) -> None:
+    """Called on every send: once the active coaching task has texted, it is final."""
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return
+    if task is not None and _active_coaching_tasks.get(phone) is task:
+        _committed_coaching_tasks.add(task)
+        _active_task_user_text.pop(phone, None)
+
+
+_MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*|__(.+?)__", re.DOTALL)
+
+
+def _strip_markdown(text: str) -> str:
+    """iMessage shows markdown literally ("**end session**"); drop bold markers."""
+    return _MD_BOLD_RE.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), text)
+
+
 async def blooio_send_message(phone: str, text: str, *, idempotency_key: str | None = None) -> None:
     """Send a text message via Blooio API v2."""
+    _mark_reply_committed(phone)
+    text = _strip_markdown(text)
     await blooio_typing_off(phone)
     chat_id_encoded = quote(phone, safe="")
     url = f"{BLOOIO_BASE_URL}/chats/{chat_id_encoded}/messages"
@@ -545,6 +566,7 @@ async def _retry_device_unreachable(phone: str, text: str, original_message_id: 
 
 async def blooio_send_vcard(phone: str) -> None:
     """Send TanyaTalk contact card on first interaction so clients can save the number."""
+    _mark_reply_committed(phone)
     chat_id_encoded = quote(phone, safe="")
     url = f"{BLOOIO_BASE_URL}/chats/{chat_id_encoded}/messages"
     vcf_url = f"{TANYA_PUBLIC_URL}/tanya.vcf"
@@ -722,6 +744,39 @@ REFERRAL_STATE_PATH = _BOT_DIR / "logs" / "referral_nudges.json"
 
 _USAGE_CSV_LOCK = threading.Lock()
 _REFERRAL_STATE_LOCK = threading.Lock()
+
+# Git child processes (git-remote-https, credential helpers) used to outlive a timed-out git
+# command: subprocess.run only kills the parent, the orphans hung on the network forever and
+# piled up until the container hit its process limit ("cannot fork()", "can't start new thread").
+# Every git command now runs in its own process group that is killed as a whole on timeout,
+# and stalled transfers abort on their own.
+_GIT_ENV = {
+    **os.environ,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_HTTP_LOW_SPEED_LIMIT": "1000",
+    "GIT_HTTP_LOW_SPEED_TIME": "30",
+}
+
+
+def _run_proc(cmd: list[str], *, capture_output: bool = True, text: bool = False,
+              timeout: float | None = None) -> subprocess.CompletedProcess:
+    """subprocess.run replacement that kills the command's whole process group on timeout."""
+    import signal as _signal
+    pipe = subprocess.PIPE if capture_output else None
+    proc = subprocess.Popen(cmd, stdout=pipe, stderr=pipe, text=text,
+                            env=_GIT_ENV, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, _signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        logger.warning("Killed hung command after %ss: %s", timeout, " ".join(cmd[:4]))
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
 _VAULT_GIT_LOCK = threading.Lock()
 _VAULT_INDEX_LOCK = asyncio.Lock()
 
@@ -732,15 +787,15 @@ VAULT_GIT_EMAIL = os.getenv("VAULT_GIT_EMAIL", "228111052+cole-projects@users.no
 
 def _set_vault_author(vault: Path) -> None:
     """Vault commits are authored as cole-projects (GitHub noreply email)."""
-    subprocess.run(["git", "-C", str(vault), "config", "user.name", VAULT_GIT_NAME], capture_output=True, timeout=10)
-    subprocess.run(["git", "-C", str(vault), "config", "user.email", VAULT_GIT_EMAIL], capture_output=True, timeout=10)
+    _run_proc(["git", "-C", str(vault), "config", "user.name", VAULT_GIT_NAME], capture_output=True, timeout=10)
+    _run_proc(["git", "-C", str(vault), "config", "user.email", VAULT_GIT_EMAIL], capture_output=True, timeout=10)
 
 
 _vault_context_stale: bool = False
 
 
 def _git(vault: Path, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(vault), *args], capture_output=True, text=True, timeout=timeout)
+    return _run_proc(["git", "-C", str(vault), *args], capture_output=True, text=True, timeout=timeout)
 
 
 def _vault_pull_safely(vault: Path) -> bool:
@@ -796,7 +851,7 @@ def ensure_vault() -> None:
     if vault.exists() and (vault / ".git").exists():
         logger.info("Vault exists, pulling latest...")
         # The clone stores the token in its remote URL; refresh it so a rotated GITHUB_PAT takes effect.
-        subprocess.run(["git", "-C", str(vault), "remote", "set-url", "origin", repo_url],
+        _run_proc(["git", "-C", str(vault), "remote", "set-url", "origin", repo_url],
                        capture_output=True, timeout=10)
         _set_vault_author(vault)
         try:
@@ -813,7 +868,7 @@ def ensure_vault() -> None:
         shutil.rmtree(vault)
     vault.parent.mkdir(parents=True, exist_ok=True)
     try:
-        result = subprocess.run(
+        result = _run_proc(
             ["git", "clone", repo_url, str(vault)],
             capture_output=True, text=True, timeout=120,
         )
@@ -837,13 +892,13 @@ def mark_vault_dirty() -> None:
 def _vault_has_unpushed_work(vault: Path) -> bool:
     """True if the vault has uncommitted changes or commits not yet pushed."""
     try:
-        status = subprocess.run(
+        status = _run_proc(
             ["git", "-C", str(vault), "status", "--porcelain"],
             capture_output=True, text=True, timeout=10,
         )
         if status.stdout.strip():
             return True
-        ahead = subprocess.run(
+        ahead = _run_proc(
             ["git", "-C", str(vault), "rev-list", "--count", "@{upstream}..HEAD"],
             capture_output=True, text=True, timeout=10,
         )
@@ -860,14 +915,14 @@ def _do_vault_push() -> bool:
     """Run git add/commit/push synchronously inside a thread. Caller holds _VAULT_GIT_LOCK."""
     vault = Path(VAULT_PATH)
     try:
-        subprocess.run(["git", "-C", str(vault), "add", "."], capture_output=True, timeout=30)
-        status = subprocess.run(
+        _run_proc(["git", "-C", str(vault), "add", "."], capture_output=True, timeout=30)
+        status = _run_proc(
             ["git", "-C", str(vault), "status", "--porcelain"],
             capture_output=True, text=True, timeout=10,
         )
         has_uncommitted = bool(status.stdout.strip())
         if has_uncommitted:
-            result = subprocess.run(
+            result = _run_proc(
                 ["git", "-C", str(vault), "commit", "-m", "Vault sync"],
                 capture_output=True, text=True, timeout=30,
             )
@@ -876,7 +931,7 @@ def _do_vault_push() -> bool:
                 return False
 
         # Check for committed-but-unpushed work (e.g. push was rejected previously)
-        ahead = subprocess.run(
+        ahead = _run_proc(
             ["git", "-C", str(vault), "rev-list", "--count", "@{upstream}..HEAD"],
             capture_output=True, text=True, timeout=10,
         )
@@ -893,7 +948,7 @@ def _do_vault_push() -> bool:
         # Merge in commits pushed from elsewhere (Obsidian) without ever discarding local work
         _vault_pull_safely(vault)
 
-        result = subprocess.run(
+        result = _run_proc(
             ["git", "-C", str(vault), "push"],
             capture_output=True, text=True, timeout=60,
         )
@@ -1321,6 +1376,10 @@ _typing_tasks: dict[str, asyncio.Task] = {}   # 3-second typing bubble timer
 _active_coaching_tasks: dict[str, asyncio.Task] = {}   # in-flight Claude call task per phone
 _active_task_starts: dict[str, float] = {}             # when each task started (event loop time)
 _active_task_user_text: dict[str, str] = {}            # combined user text being processed
+# Tasks that already started texting the client. They must not be cancelled or merged again:
+# on Nov 23 a reply went out and its message was still folded into the next turn
+# ("Como estas" asked twice), which can make Tanya answer the same thing twice.
+_committed_coaching_tasks: set[asyncio.Task] = set()
 awaiting_delete_confirmation: dict[str, bool] = {}
 awaiting_topup_confirmation: dict[str, bool] = {}
 topup_link_sent: dict[str, bool] = {}  # link delivered; cap gate stays until Stripe webhook credits
@@ -4735,7 +4794,7 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
     # cancel it and fold its user text back into the pending buffer so the next fire
     # includes everything in one combined call.
     active_task = _active_coaching_tasks.get(phone)
-    if active_task and not active_task.done():
+    if active_task and not active_task.done() and active_task not in _committed_coaching_tasks:
         elapsed = asyncio.get_event_loop().time() - _active_task_starts.get(phone, 0.0)
         if elapsed < COACHING_TASK_CANCEL_WINDOW_SEC:
             prior_text = _active_task_user_text.get(phone)
@@ -4780,10 +4839,14 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
             return
         combined = "\n\n".join(msgs)
         task = asyncio.current_task()
+        prev = _active_coaching_tasks.get(phone)
         _active_coaching_tasks[phone] = task
         _active_task_starts[phone] = asyncio.get_event_loop().time()
         _active_task_user_text[phone] = combined
         try:
+            if prev is not None and prev is not task and not prev.done():
+                # The previous reply already went out; let it finish saving so Claude sees it.
+                await asyncio.wait([prev], timeout=60)
             await _fire_coaching_message(phone, user_name, combined)
         except asyncio.CancelledError:
             # A new message arrived mid-generation. Clean up any orphaned user message
@@ -4793,9 +4856,11 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
                 conv.pop()
             raise
         finally:
-            _active_coaching_tasks.pop(phone, None)
-            _active_task_starts.pop(phone, None)
-            _active_task_user_text.pop(phone, None)
+            _committed_coaching_tasks.discard(task)
+            if _active_coaching_tasks.get(phone) is task:
+                _active_coaching_tasks.pop(phone, None)
+                _active_task_starts.pop(phone, None)
+                _active_task_user_text.pop(phone, None)
 
     _debounce_tasks[phone] = asyncio.ensure_future(_fire())
 
@@ -5433,6 +5498,99 @@ def _restore_session_snapshot() -> None:
             pass
 
 
+# ---------------------------------------------------------------------------
+# Resource watchdog: the Nov 18-23 deployment slowly ran out of processes/threads and
+# silently dropped client replies. Log usage, clean up stuck git children, and restart
+# cleanly (session snapshot + vault push via _shutdown) well before the limit is hit.
+# ---------------------------------------------------------------------------
+RESOURCE_CHECK_SECONDS = int(os.getenv("RESOURCE_CHECK_SECONDS", "300"))
+RESOURCE_RESTART_FRACTION = float(os.getenv("RESOURCE_RESTART_FRACTION", "0.7"))
+RESOURCE_THREAD_LIMIT = int(os.getenv("RESOURCE_THREAD_LIMIT", "400"))  # used when no cgroup pids limit
+_restart_requested = False
+
+
+def _read_int(path: str) -> int | None:
+    try:
+        raw = Path(path).read_text().strip()
+        return None if raw == "max" else int(raw)
+    except Exception:
+        return None
+
+
+def _resource_snapshot() -> dict:
+    """Thread / process usage, plus stuck git processes (pid, age seconds)."""
+    pids_current = _read_int("/sys/fs/cgroup/pids.current") or _read_int("/sys/fs/cgroup/pids/pids.current")
+    pids_max = _read_int("/sys/fs/cgroup/pids.max") or _read_int("/sys/fs/cgroup/pids/pids.max")
+    procs = 0
+    git_procs: list[tuple[int, float]] = []
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            procs += 1
+            try:
+                comm = Path(f"/proc/{entry}/comm").read_text().strip()
+                if not comm.startswith("git"):
+                    continue
+                fields = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
+                age = uptime - int(fields[19]) / hz  # starttime is field 22 overall
+                git_procs.append((int(entry), age))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return {
+        "threads": threading.active_count(),
+        "procs": procs,
+        "pids_current": pids_current,
+        "pids_max": pids_max,
+        "git_procs": git_procs,
+    }
+
+
+def _bot_is_busy() -> bool:
+    return any(not t.done() for t in list(_active_coaching_tasks.values()) + list(_debounce_tasks.values())) \
+        or bool(_finalize_tasks)
+
+
+async def _resource_watchdog_loop() -> None:
+    import signal as _signal
+    global _restart_requested
+    await asyncio.sleep(60)
+    while True:
+        try:
+            snap = await asyncio.to_thread(_resource_snapshot)
+            stuck = [pid for pid, age in snap["git_procs"] if age > 600]
+            for pid in stuck:
+                try:
+                    os.kill(pid, _signal.SIGKILL)
+                except Exception:
+                    pass
+            logger.info(
+                "Resources: threads=%d procs=%d pids=%s/%s git=%d killed_stuck_git=%d",
+                snap["threads"], snap["procs"], snap["pids_current"], snap["pids_max"],
+                len(snap["git_procs"]), len(stuck),
+            )
+            if snap["pids_current"] and snap["pids_max"]:
+                over = snap["pids_current"] >= RESOURCE_RESTART_FRACTION * snap["pids_max"]
+            else:
+                over = snap["threads"] >= RESOURCE_THREAD_LIMIT
+            if over:
+                logger.error("Resources near the limit; restarting cleanly once no reply is in flight")
+                for _ in range(36):  # wait up to 3 minutes for in-flight replies
+                    if not _bot_is_busy():
+                        break
+                    await asyncio.sleep(5)
+                _restart_requested = True
+                os.kill(os.getpid(), _signal.SIGTERM)  # uvicorn runs _shutdown, then main() exits 1
+                return
+        except Exception as e:
+            logger.error("Resource watchdog error: %s", e)
+        await asyncio.sleep(RESOURCE_CHECK_SECONDS)
+
+
 async def _startup() -> None:
     billing_db.configure(_BOT_DIR / "logs" / "billing.db")
     await billing_db.init_db()
@@ -5461,6 +5619,7 @@ async def _startup() -> None:
     asyncio.ensure_future(_vault_push_loop())
     asyncio.ensure_future(_vault_pull_loop())
     asyncio.ensure_future(_audio_cleanup_loop())
+    asyncio.ensure_future(_resource_watchdog_loop())
     await asyncio.to_thread(_cleanup_stale_audio_files)
     logger.info("Tanya Talk iMessage server started")
 
@@ -5493,6 +5652,9 @@ def main() -> None:
         uvicorn.run(_fastapi_app, host="0.0.0.0", port=port, log_level="info")
     finally:
         release_single_instance_lock()
+    if _restart_requested:
+        # Non-zero exit so Railway's restart policy brings the bot straight back up.
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

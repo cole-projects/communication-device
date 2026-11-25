@@ -412,6 +412,9 @@ async def _generate_follow_up_message(
     """Generate a one-line check-in that implies Tanya is thinking of them — does not invite conversation."""
     text = await asyncio.to_thread(session_path.read_text, encoding="utf-8")
     data = read_follow_up_extraction(text)
+    # The extraction notes are always English; the client's own words show their language.
+    client_lines = re.findall(r"^\*\*Client:\*\*\s*(.+)$", text, re.MULTILINE)
+    client_sample = "\n".join(f"- {line.strip()[:200]}" for line in client_lines[-8:]) or "(none)"
 
     prompt = f"""Generate a follow-up text message from Tanya to client {client_name}.
 
@@ -422,6 +425,8 @@ Structure: 2 sentences total.
 Rules:
 - Never use: checking in, follow-up, just wanted to, hope you're doing well.
 - Never use em dashes.
+- Write it in the same language the client texted in (see their messages below). If they wrote in Spanish, the whole message is in Spanish.
+- Never reference a moment where Tanya declined a request, set a boundary, or clarified what TanyaTalk is not for. Pick something the client shared about their own life instead; if there is nothing like that, keep it a warm, simple invitation to share what's on their mind.
 - Both sentences should sound like a warm text from someone who genuinely remembers — not a form letter.
 - Gold standard: the client thinks "I can't believe she remembered that."
 
@@ -430,6 +435,9 @@ Session excerpts:
 - Emotional moments: {data.get('emotional_moments', '(none)')}
 - Flagged topics: {data.get('flagged_topics', '(none)')}
 - Phase context: {data.get('phase_context', '(none)')}
+
+The client's own messages (for language and tone):
+{client_sample}
 
 Return ONLY the message text, nothing else."""
 
