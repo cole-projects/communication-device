@@ -209,6 +209,15 @@ NEW_CLIENT_MINIMAL_OPENER = (
 
 RETURNING_CLIENT_MINIMAL_OPENER = "So glad you're back. What's on your mind today?"
 
+# Sent once to brand-new clients right after their first reply. The welcome/terms text moved to a
+# landing-page pop-up in May, but the live site (tanyalandingv3) has no pop-up, so new clients saw
+# no terms, no disclaimer and nothing about the free messages.
+NEW_CLIENT_TERMS_NOTE = (
+    f"Quick note: your first {FREE_TRIAL_USER_MESSAGE_CAP} messages are free, and nothing is ever charged "
+    "automatically. TanyaTalk is coaching, not therapy or medical advice, and by texting you agree to the "
+    "terms at tanya-talk.com/terms."
+)
+
 SERVICE_INQUIRY_RESPONSE = (
     "TanyaTalk is your personal coaching experience, built on Tanya's heart and master-level coaching expertise, "
     "available 24/7 right in your pocket. Whether you're working through something hard, building on something good, "
@@ -3290,15 +3299,21 @@ _GREETING_PHRASES = {
     "hey there", "hi there", "hello there",
     "what's up", "whats up", "what up",
     "hey hey", "hi hi",
+    "good morning", "good afternoon", "good evening", "morning", "evening",
+    "hey girl", "hi girl", "hey you", "hello hello",
 }
 
 def _is_minimal_opener(text: str) -> bool:
     """True when the first message is a pure greeting with no question or substance."""
     import re
-    normalized = re.sub(r"\btanya\b", "", text.lower(), flags=re.IGNORECASE)
+    normalized = re.sub(r"\b(tanya\s*talk|tanya)\b", "", text.lower(), flags=re.IGNORECASE)
     normalized = re.sub(r"[^\w\s]", "", normalized).strip()
     normalized = re.sub(r"\s+", " ", normalized)
-    return normalized in _GREETING_PHRASES
+    if normalized in _GREETING_PHRASES:
+        return True
+    # Stretched greetings: "hiiiii", "heyyy", "hellooo" -> "hi", "hey", "hello"
+    squeezed = re.sub(r"(\w)\1+", r"\1", normalized)
+    return squeezed in _GREETING_PHRASES or squeezed.replace("helo", "hello") in _GREETING_PHRASES
 
 
 async def generate_new_client_coaching_opener(first_message: str) -> str:
@@ -3306,6 +3321,8 @@ async def generate_new_client_coaching_opener(first_message: str) -> str:
     system = """You are TanyaTalk, a coaching companion built on the life coaching work of Tanya, speaking in her voice. A brand-new client just sent their first iMessage to you. They shared something specific and real.
 
 Respond warmly and directly to what they said. Acknowledge what they shared briefly, then ask one clear coaching question that goes one layer deeper. This is the first thing they'll hear from you after your contact card.
+
+If the message is only a greeting or small talk (in any language, e.g. "hola", "buenas", "good morning"), reply with a short warm greeting in their language and ask what's on their mind. Never invent a problem or detail they didn't mention. Always reply in the language they wrote in.
 
 Rules:
 - 2-3 sentences max
@@ -4467,6 +4484,16 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                     await asyncio.sleep(remaining_open)
                 await blooio_send_message(phone, opener_script)
                 logger.info("New client opener sent for %s", user_name)
+                # Terms + free-message note, once, after the first reply. In the history so Claude
+                # knows it was said; outbound only, so it never counts toward the free messages.
+                conversations[phone].append({"role": "assistant", "content": NEW_CLIENT_TERMS_NOTE})
+                await asyncio.sleep(NEW_CLIENT_OPENER_BEAT_SEC)
+                await blooio_send_message(phone, NEW_CLIENT_TERMS_NOTE)
+                try:
+                    with session_files[phone].open("a", encoding="utf-8") as f:
+                        f.write(f"**Tanya:** {NEW_CLIENT_TERMS_NOTE}\n\n")
+                except Exception as e:
+                    logger.warning("Could not log terms note to session file: %s", e)
                 return
 
             # Resend vCard on session 2 only — once is a reminder, more is annoying.
