@@ -34,11 +34,11 @@ prompt = tanya_bot.build_static_prompt()
 
 check(
     "Rule 1: Always in character",
-    "Always respond fully in character as Tanya" in prompt,
+    "Always respond fully in character as TanyaTalk" in prompt,
 )
 check(
-    "Rule 2: No third person",
-    'Never refer to Tanya in the third person' in prompt,
+    "Rule 2: Speaks as TanyaTalk, never claims to be Tanya",
+    "You are TanyaTalk, not Tanya herself" in prompt and "never claim to be Tanya" in prompt,
 )
 check(
     "Rule 3: No system/technical mechanics",

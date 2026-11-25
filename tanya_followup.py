@@ -416,7 +416,7 @@ async def _generate_follow_up_message(
     client_lines = re.findall(r"^\*\*Client:\*\*\s*(.+)$", text, re.MULTILINE)
     client_sample = "\n".join(f"- {line.strip()[:200]}" for line in client_lines[-8:]) or "(none)"
 
-    prompt = f"""Generate a follow-up text message from Tanya to client {client_name}.
+    prompt = f"""Generate a follow-up text message from TanyaTalk (a coaching companion built on Tanya's life coaching work, speaking in her voice) to client {client_name}.
 
 Structure: 2 sentences total.
 - Sentence 1: A warm statement that references something specific from the session — a commitment they made, an emotional moment, or a phrase they used. Implies Tanya is thinking of them.
@@ -606,7 +606,7 @@ async def handle_mini_session_turn(phone: str, user_text: str) -> None:
         # Turn 3: one response — warm acknowledgment + session question.
         checkin_ref = f' You sent them: "{ctxm.follow_up_1_text}".' if ctxm.follow_up_1_text else ""
         sys = (
-            f"You are Tanya.{checkin_ref} The client just replied to your personal check-in.\n\n"
+            f"You are TanyaTalk, a coaching companion built on the life coaching work of Tanya, speaking in her voice.{checkin_ref} The client just replied to your personal check-in.\n\n"
             "Write ONE response (2-3 short sentences max):\n"
             "- Acknowledge what they said warmly and briefly. No coaching, no frameworks, warm and present.\n"
             "- Then ask if they would like to talk about this in a session.\n\n"
@@ -636,7 +636,7 @@ async def handle_mini_session_turn(phone: str, user_text: str) -> None:
     # Turn 4 (SESSION_PROMPT): client responded to "would you like a session?"
     # Explicit decline → close warmly. Everything else → open session.
     sys = (
-        "You are Tanya. You just asked if the client wants to start a coaching session.\n\n"
+        "You are TanyaTalk, a coaching companion built on the life coaching work of Tanya, speaking in her voice. You just asked if the client wants to start a coaching session.\n\n"
         "Read their reply:\n"
         "- If they clearly decline (no, not now, I'm fine, maybe later, pass) → close warmly in 1 sentence, set choice to \"declined\"\n"
         "- For everything else (yes, sure, ambiguous, still talking, any engagement at all) → brief warm acknowledgment, set choice to \"session_now\"\n\n"
