@@ -209,13 +209,11 @@ NEW_CLIENT_MINIMAL_OPENER = (
 
 RETURNING_CLIENT_MINIMAL_OPENER = "So glad you're back. What's on your mind today?"
 
-# Sent once to brand-new clients right after their first reply. The welcome/terms text moved to a
-# landing-page pop-up in May, but the live site (tanyalandingv3) has no pop-up, so new clients saw
-# no terms, no disclaimer and nothing about the free messages.
+# Sent once to brand-new clients right after their first reply, so they know about the free messages
+# (the welcome text that used to say so is no longer sent).
 NEW_CLIENT_TERMS_NOTE = (
     f"Quick note: your first {FREE_TRIAL_USER_MESSAGE_CAP} messages are free, and nothing is ever charged "
-    "automatically. TanyaTalk is coaching, not therapy or medical advice, and by texting you agree to the "
-    "terms at tanya-talk.com/terms."
+    "automatically."
 )
 
 SERVICE_INQUIRY_RESPONSE = (

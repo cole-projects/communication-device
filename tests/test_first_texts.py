@@ -76,7 +76,7 @@ def test_new_client_gets_card_opener_then_terms_note() -> None:
     assert vcards == 1, vcards
     assert sent == [tb.NEW_CLIENT_MINIMAL_OPENER, tb.NEW_CLIENT_TERMS_NOTE], sent
     assert "15 messages are free" in tb.NEW_CLIENT_TERMS_NOTE
-    assert "tanya-talk.com/terms" in tb.NEW_CLIENT_TERMS_NOTE
+    assert "charged automatically" in tb.NEW_CLIENT_TERMS_NOTE
     assert count <= 1, count  # the note never uses up a free message
 
 
