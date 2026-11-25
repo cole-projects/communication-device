@@ -1415,6 +1415,19 @@ SESSION_END_NORMALIZED = frozenset(
         "close the session",
         "finish session",
         "finished session",
+        # Spanish (Tanya gives Spanish speakers "terminar sesión")
+        "terminar sesion",
+        "terminar sesión",
+        "terminar la sesion",
+        "terminar la sesión",
+        "fin de sesion",
+        "fin de sesión",
+        "fin de la sesion",
+        "fin de la sesión",
+        "cerrar sesion",
+        "cerrar sesión",
+        "cerrar la sesion",
+        "cerrar la sesión",
     }
 )
 
@@ -1438,7 +1451,8 @@ def normalize_session_end_candidate(text: str) -> str:
 
 
 SESSION_END_TAIL_PHRASES = frozenset(
-    {"end session", "end the session", "end session now", "end session please"}
+    {"end session", "end the session", "end session now", "end session please",
+     "terminar sesion", "terminar sesión", "terminar la sesion", "terminar la sesión"}
 )
 
 
@@ -4631,6 +4645,41 @@ async def _handle_at_monthly_cap(phone: str, user_name: str, user_text: str) -> 
     return True
 
 
+COACHING_REPLY_FAILED_MESSAGE = "Sorry, I lost my train of thought for a second. Could you send that again?"
+COACHING_RETRY_DELAY_SEC = 5.0
+
+
+def _drop_orphan_user_turn(phone: str, combined: str) -> None:
+    """Remove the user turn a failed reply left at the end of the history (so a retry doesn't duplicate it)."""
+    conv = conversations.get(phone)
+    if conv and conv[-1].get("role") == "user" and conv[-1].get("content") in combined:
+        conv.pop()
+
+
+async def _fire_coaching_message_with_retry(phone: str, user_name: str, combined: str, task: asyncio.Task) -> None:
+    """A crash used to drop the reply silently (Nov 23). Retry once; if that fails too, ask the client to resend.
+
+    Never retries once something was already texted for this turn, so the client can't get a duplicate.
+    """
+    for attempt in (1, 2):
+        try:
+            await _fire_coaching_message(phone, user_name, combined)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Coaching reply failed (attempt %d) for %s", attempt, _phone_key(phone))
+            if task in _committed_coaching_tasks:
+                return
+            _drop_orphan_user_turn(phone, combined)
+            if attempt == 1:
+                await asyncio.sleep(COACHING_RETRY_DELAY_SEC)
+    try:
+        await blooio_send_message(phone, COACHING_REPLY_FAILED_MESSAGE)
+    except Exception:
+        logger.exception("Could not send the resend request to %s", _phone_key(phone))
+
+
 async def handle_inbound_message(phone: str, user_text: str) -> None:
     """Route one inbound iMessage from phone through the full Tanya logic."""
     phone = normalize_phone(phone)
@@ -4847,7 +4896,7 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
             if prev is not None and prev is not task and not prev.done():
                 # The previous reply already went out; let it finish saving so Claude sees it.
                 await asyncio.wait([prev], timeout=60)
-            await _fire_coaching_message(phone, user_name, combined)
+            await _fire_coaching_message_with_retry(phone, user_name, combined, task)
         except asyncio.CancelledError:
             # A new message arrived mid-generation. Clean up any orphaned user message
             # that was appended to conversations before the Claude call was cancelled.

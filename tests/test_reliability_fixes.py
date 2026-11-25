@@ -132,6 +132,68 @@ def test_followup_prompt_has_language_rule() -> None:
     assert "set a boundary" in prompt
 
 
+async def _one_turn(fire_impl) -> list[str]:
+    sent: list[str] = []
+
+    async def fake_post(url, payload, **kwargs):
+        sent.append(payload.get("text", ""))
+
+    tb.client_names[PHONE] = "Client"
+    with patch.object(tb, "_fire_coaching_message", fire_impl), \
+         patch.object(tb, "_blooio_post", fake_post), \
+         patch.object(tb, "COACHING_RETRY_DELAY_SEC", 0.1), \
+         patch.object(tb, "blooio_typing_on", AsyncMock()), \
+         patch.object(tb, "blooio_typing_off", AsyncMock()), \
+         patch.object(tb, "_handle_at_monthly_cap", AsyncMock(return_value=False)), \
+         patch.object(tb, "ai_detects_cancel_intent", AsyncMock(return_value=False)), \
+         patch.object(tb, "ai_detects_delete_intent", AsyncMock(return_value=False)), \
+         patch.object(tb.tanya_followup, "cancel_all_followup_jobs_for_chat", lambda *a, **k: None), \
+         patch.object(tb.tanya_followup, "in_mini_session", lambda *a, **k: False):
+        await tb.handle_inbound_message(PHONE, "Cómo te llamas")
+        await asyncio.sleep(tb.DEBOUNCE_SECONDS + 1.0)
+    return sent
+
+
+def test_crashed_reply_is_retried() -> None:
+    attempts = []
+
+    async def flaky(phone, user_name, user_text):
+        attempts.append(user_text)
+        if len(attempts) == 1:
+            raise RuntimeError("can't start new thread")
+        await tb.blooio_send_message(phone, "Soy Tanya!")
+
+    sent = asyncio.run(_one_turn(flaky))
+    assert len(attempts) == 2, attempts
+    assert sent == ["Soy Tanya!"], sent
+
+
+def test_reply_failing_twice_asks_to_resend() -> None:
+    async def broken(phone, user_name, user_text):
+        raise RuntimeError("can't start new thread")
+
+    sent = asyncio.run(_one_turn(broken))
+    assert sent == [tb.COACHING_REPLY_FAILED_MESSAGE], sent
+
+
+def test_no_retry_after_something_was_sent() -> None:
+    attempts = []
+
+    async def fails_after_send(phone, user_name, user_text):
+        attempts.append(1)
+        await tb.blooio_send_message(phone, "Soy Tanya!")
+        raise RuntimeError("profile save failed")
+
+    sent = asyncio.run(_one_turn(fails_after_send))
+    assert len(attempts) == 1 and sent == ["Soy Tanya!"], (attempts, sent)
+
+
+def test_spanish_session_end() -> None:
+    for phrase in ("terminar sesión", "Terminar sesion", "fin de la sesión", "por favor terminar sesión"):
+        assert tb.is_session_end_message(phrase), phrase
+    assert not tb.is_session_end_message("Buscando una amiga")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
