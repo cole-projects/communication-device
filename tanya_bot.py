@@ -209,7 +209,7 @@ NEW_CLIENT_MINIMAL_OPENER = (
 
 RETURNING_CLIENT_MINIMAL_OPENER = "So glad you're back. What's on your mind today?"
 
-# Sent once to brand-new clients right after their first reply, so they know about the free messages
+# Sent once to brand-new clients just before their first reply, so they know about the free messages
 # (the welcome text that used to say so is no longer sent).
 NEW_CLIENT_TERMS_NOTE = (
     f"Quick note: your first {FREE_TRIAL_USER_MESSAGE_CAP} messages are free, and nothing is ever charged "
@@ -4462,6 +4462,10 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                 # Commit state BEFORE sending — if SIGTERM fires mid-send the snapshot
                 # already shows the opener as done, preventing a re-send on restore.
                 pending_first_message_opener.pop(phone, None)
+                # The free-messages note goes out first, then the opener ("Save my contact..." etc).
+                # Both are in the history so Claude knows the note was said; outbound only, so the
+                # note never counts toward the free messages.
+                conversations[phone].append({"role": "assistant", "content": NEW_CLIENT_TERMS_NOTE})
                 conversations[phone].append({"role": "assistant", "content": opener_script})
                 if len(conversations[phone]) > MAX_HISTORY * 2:
                     conversations[phone] = conversations[phone][-(MAX_HISTORY * 2):]
@@ -4470,7 +4474,7 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                     session_files[phone],
                     user_name,
                     user_text,
-                    opener_script,
+                    f"{NEW_CLIENT_TERMS_NOTE}\n\n{opener_script}",
                 )
                 if in_ft:
                     free_trial_user_msg_count[phone] = n_ft
@@ -4480,18 +4484,10 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                 remaining_open = RESPONSE_DELAY_SECONDS - elapsed_since_anchor
                 if remaining_open > 0:
                     await asyncio.sleep(remaining_open)
-                await blooio_send_message(phone, opener_script)
-                logger.info("New client opener sent for %s", user_name)
-                # Terms + free-message note, once, after the first reply. In the history so Claude
-                # knows it was said; outbound only, so it never counts toward the free messages.
-                conversations[phone].append({"role": "assistant", "content": NEW_CLIENT_TERMS_NOTE})
-                await asyncio.sleep(NEW_CLIENT_OPENER_BEAT_SEC)
                 await blooio_send_message(phone, NEW_CLIENT_TERMS_NOTE)
-                try:
-                    with session_files[phone].open("a", encoding="utf-8") as f:
-                        f.write(f"**Tanya:** {NEW_CLIENT_TERMS_NOTE}\n\n")
-                except Exception as e:
-                    logger.warning("Could not log terms note to session file: %s", e)
+                await asyncio.sleep(NEW_CLIENT_OPENER_BEAT_SEC)
+                await blooio_send_message(phone, opener_script)
+                logger.info("New client note + opener sent for %s", user_name)
                 return
 
             # Resend vCard on session 2 only — once is a reminder, more is annoying.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-First texts a brand-new client gets: contact card, opener, then the one-time terms note.
+First texts a brand-new client gets: contact card, the one-time free-messages note, then the opener.
 
 Run from repo root:
   cd "Communication Device" && python3 tests/test_first_texts.py
@@ -71,19 +71,19 @@ async def _first_text(phone: str, text: str, *, returning: bool = False) -> tupl
     return sent, len(vcards), count
 
 
-def test_new_client_gets_card_opener_then_terms_note() -> None:
+def test_new_client_gets_card_note_then_opener() -> None:
     sent, vcards, count = asyncio.run(_first_text("+15550003333", "hey tanya"))
     assert vcards == 1, vcards
-    assert sent == [tb.NEW_CLIENT_MINIMAL_OPENER, tb.NEW_CLIENT_TERMS_NOTE], sent
+    assert sent == [tb.NEW_CLIENT_TERMS_NOTE, tb.NEW_CLIENT_MINIMAL_OPENER], sent
     assert "15 messages are free" in tb.NEW_CLIENT_TERMS_NOTE
     assert "charged automatically" in tb.NEW_CLIENT_TERMS_NOTE
     assert count <= 1, count  # the note never uses up a free message
 
 
-def test_spanish_greeting_gets_coaching_opener_then_note() -> None:
+def test_spanish_greeting_gets_note_then_coaching_opener() -> None:
     sent, vcards, _ = asyncio.run(_first_text("+15550004444", "hola"))
     assert vcards == 1 and len(sent) == 2, sent
-    assert sent[0].startswith("Hola") and sent[1] == tb.NEW_CLIENT_TERMS_NOTE, sent
+    assert sent[0] == tb.NEW_CLIENT_TERMS_NOTE and sent[1].startswith("Hola"), sent
 
 
 def test_returning_client_gets_no_terms_note() -> None:
