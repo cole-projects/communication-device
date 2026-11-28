@@ -97,7 +97,7 @@ def test_repeat_greeting_gets_nudge_not_reintro() -> None:
     assert vcards == 1, vcards
     assert sent == [tb.NEW_CLIENT_TERMS_NOTE, tb.NEW_CLIENT_MINIMAL_OPENER,
                     tb.REPEAT_GREETING_NUDGES[0], tb.REPEAT_GREETING_NUDGES[1]], sent
-    assert count <= 1, count  # repeat hellos don't use up free messages
+    assert count == 3, count  # every hello counts as a free message
 
 
 def test_opener_offers_examples() -> None:

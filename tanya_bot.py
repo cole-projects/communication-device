@@ -209,7 +209,7 @@ NEW_CLIENT_MINIMAL_OPENER = (
 )
 
 # A client who only says hi again (e.g. taps the ad twice) before sharing anything gets a short
-# nudge instead of a second introduction. Not sent to Claude and not counted as a free message.
+# nudge instead of a second introduction. Not sent to Claude; counts as a free message like any other.
 REPEAT_GREETING_NUDGES = (
     "Hey again! No pressure at all. Whatever's on your mind is welcome here, big or small.",
     "I'm right here whenever you're ready. Even one word about how you're feeling is a great place to start.",
@@ -4546,11 +4546,14 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
             nudge = next((n for n in REPEAT_GREETING_NUDGES if n not in _sent), REPEAT_GREETING_NUDGES[-1])
             conversations[phone].append({"role": "assistant", "content": nudge})
             await asyncio.to_thread(append_exchange, session_files[phone], user_name, user_text, nudge)
+            if in_ft:
+                free_trial_user_msg_count[phone] = n_ft
+                await billing_db.save_trial_msg_count(ph, n_ft)
             elapsed = asyncio.get_event_loop().time() - session_turn_anchor_time
             if RESPONSE_DELAY_SECONDS - elapsed > 0:
                 await asyncio.sleep(RESPONSE_DELAY_SECONDS - elapsed)
             await blooio_send_message(phone, nudge)
-            logger.info("Repeat greeting nudge sent for %s (not counted as a free message)", user_name)
+            logger.info("Repeat greeting nudge sent for %s", user_name)
             return
 
         message_received_at = asyncio.get_event_loop().time()
