@@ -204,7 +204,15 @@ CONTACT_SAVE_PROMPT_RETURNING = (
 )
 
 NEW_CLIENT_MINIMAL_OPENER = (
-    "Save my contact so you can always find me. So glad you reached out, what's on your mind today?"
+    "Save my contact so you can always find me. So glad you reached out! What's on your mind today? "
+    "It could be work, relationships, stress, or anything at all."
+)
+
+# A client who only says hi again (e.g. taps the ad twice) before sharing anything gets a short
+# nudge instead of a second introduction. Not sent to Claude and not counted as a free message.
+REPEAT_GREETING_NUDGES = (
+    "Hey again! No pressure at all. Whatever's on your mind is welcome here, big or small.",
+    "I'm right here whenever you're ready. Even one word about how you're feeling is a great place to start.",
 )
 
 RETURNING_CLIENT_MINIMAL_OPENER = "So glad you're back. What's on your mind today?"
@@ -3320,7 +3328,7 @@ async def generate_new_client_coaching_opener(first_message: str) -> str:
 
 Respond warmly and directly to what they said. Acknowledge what they shared briefly, then ask one clear coaching question that goes one layer deeper. This is the first thing they'll hear from you after your contact card.
 
-If the message is only a greeting or small talk (in any language, e.g. "hola", "buenas", "good morning"), reply with a short warm greeting in their language and ask what's on their mind. Never invent a problem or detail they didn't mention. Always reply in the language they wrote in.
+If the message is only a greeting or small talk (in any language, e.g. "hola", "buenas", "good morning"), reply with a short warm greeting in their language and ask what's on their mind, with a few light examples so it's easy to answer (work, relationships, stress, or anything at all). Never invent a problem or detail they didn't mention. Always reply in the language they wrote in.
 
 Rules:
 - 2-3 sentences max
@@ -4525,6 +4533,24 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                 await billing_db.save_trial_msg_count(ph, n_ft)
             await blooio_send_message(phone, opener_script)
             logger.info("Returning client opener sent for %s", user_name)
+            return
+
+        # Only greetings so far (e.g. the ad tapped twice): nudge instead of re-introducing.
+        _prior = conversations[phone][:-1]
+        if (
+            _is_minimal_opener(user_text)
+            and any(m["role"] == "assistant" for m in _prior)
+            and all(_is_minimal_opener(m["content"]) for m in _prior if m["role"] == "user")
+        ):
+            _sent = {m["content"] for m in _prior if m["role"] == "assistant"}
+            nudge = next((n for n in REPEAT_GREETING_NUDGES if n not in _sent), REPEAT_GREETING_NUDGES[-1])
+            conversations[phone].append({"role": "assistant", "content": nudge})
+            await asyncio.to_thread(append_exchange, session_files[phone], user_name, user_text, nudge)
+            elapsed = asyncio.get_event_loop().time() - session_turn_anchor_time
+            if RESPONSE_DELAY_SECONDS - elapsed > 0:
+                await asyncio.sleep(RESPONSE_DELAY_SECONDS - elapsed)
+            await blooio_send_message(phone, nudge)
+            logger.info("Repeat greeting nudge sent for %s (not counted as a free message)", user_name)
             return
 
         message_received_at = asyncio.get_event_loop().time()

@@ -31,7 +31,7 @@ class _Resp:
         self.stop_reason = "end_turn"
 
 
-async def _first_text(phone: str, text: str, *, returning: bool = False) -> tuple[list[str], int, int]:
+async def _first_text(phone: str, text, *, returning: bool = False) -> tuple[list[str], int, int]:
     """Run one first message through the real first-contact code. Returns (texts sent, vcards, ft count)."""
     sent: list[str] = []
     vcards = []
@@ -64,7 +64,8 @@ async def _first_text(phone: str, text: str, *, returning: bool = False) -> tupl
              patch.object(tb, "NEW_CLIENT_OPENER_BEAT_SEC", 0), \
              patch.object(tb, "has_tanyatalk_access", AsyncMock(return_value=False)), \
              patch.object(tb, "start_cache_warming", lambda *a, **k: None, create=True):
-            await tb._fire_coaching_message(phone, "Client", text)
+            for t in ([text] if isinstance(text, str) else text):
+                await tb._fire_coaching_message(phone, "Client", t)
             count = tb.free_trial_user_msg_count.get(phone, 0)
             for t in list(tb.timeout_tasks.values()):
                 t.cancel()
@@ -89,6 +90,18 @@ def test_spanish_greeting_gets_note_then_coaching_opener() -> None:
 def test_returning_client_gets_no_terms_note() -> None:
     sent, _, _ = asyncio.run(_first_text("+15550005555", "hey tanya", returning=True))
     assert tb.NEW_CLIENT_TERMS_NOTE not in sent, sent
+
+
+def test_repeat_greeting_gets_nudge_not_reintro() -> None:
+    sent, vcards, count = asyncio.run(_first_text("+15550006666", ["hey tanya", "hey tanya", "hi"]))
+    assert vcards == 1, vcards
+    assert sent == [tb.NEW_CLIENT_TERMS_NOTE, tb.NEW_CLIENT_MINIMAL_OPENER,
+                    tb.REPEAT_GREETING_NUDGES[0], tb.REPEAT_GREETING_NUDGES[1]], sent
+    assert count <= 1, count  # repeat hellos don't use up free messages
+
+
+def test_opener_offers_examples() -> None:
+    assert "work, relationships, stress" in tb.NEW_CLIENT_MINIMAL_OPENER
 
 
 def test_greeting_detection() -> None:
