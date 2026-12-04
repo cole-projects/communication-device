@@ -1,5 +1,6 @@
-"""Meta "Lead" only for ad visitors: ref code parsing, ad-click endpoint, once per brand-new number,
-off unless configured, the code never reaches Tanya, and the token never leaks."""
+"""Meta "Lead" for every brand-new number: ref code parsing, ad-click endpoint, matching a text to the
+one recent ad tap (never a guess), once per number, off unless configured, the code never reaches
+Tanya, and the token never leaks."""
 import asyncio
 import hashlib
 import json
@@ -56,6 +57,12 @@ class RefCodeTests(unittest.TestCase):
 
 
 class PayloadTests(unittest.TestCase):
+    def test_without_a_click_it_is_a_chat_event_with_the_hashed_phone(self):
+        ev = meta_capi.build_lead_event("+13175550101", "f" * 64, None, now=1000)
+        self.assertEqual(ev["action_source"], "chat")
+        self.assertNotIn("event_source_url", ev)
+        self.assertEqual(ev["user_data"], {"ph": [sha("13175550101")], "country": [sha("us")]})
+
     def test_lead_is_a_website_event_tied_to_the_ad_click(self):
         ev = meta_capi.build_lead_event("+1 (317) 555-0101", "abc" * 20, CLICK, now=1000)
         self.assertEqual(ev["event_name"], "Lead")
@@ -113,7 +120,7 @@ class AdOnlyReportTests(TempDB):
         self.sent = []
 
         async def fake_send(phone, ph, click):
-            self.sent.append((ph, click["fbc"]))
+            self.sent.append((ph, (click or {}).get("fbc")))
             return True
 
         self.p = patch.object(meta_capi, "send_lead", fake_send)
@@ -123,8 +130,11 @@ class AdOnlyReportTests(TempDB):
         self.p.stop()
         super().tearDown()
 
-    def report(self, ph, code, was_new=True):
-        run(tanya_bot.report_ad_text_to_meta("+13175550101", ph, code, was_new))
+    def report(self, ph, code, was_new=True, phone="+13175550101"):
+        run(tanya_bot.report_ad_text_to_meta(phone, ph, code, was_new))
+
+    def tap(self, code, fbc):
+        run(billing_db.save_ad_click(code, fbc, None, "1.2.3.4", "Mozilla/5.0 (iPhone)", "https://tanya-talk.com/"))
 
     def test_ad_visitor_first_text_is_reported_once(self):
         run(billing_db.save_ad_click("7KQ2M", CLICK["fbc"], CLICK["fbp"], CLICK["ip"], CLICK["user_agent"], CLICK["url"]))
@@ -133,9 +143,47 @@ class AdOnlyReportTests(TempDB):
             self.report("hashA", "7KQ2M")
         self.assertEqual(self.sent, [("hashA", CLICK["fbc"])])
 
-    def test_unknown_code_is_not_reported(self):
+    def test_unknown_code_is_reported_by_phone_only(self):
         with patch.dict(os.environ, ENV):
             self.report("hashB", "ZZZZZ")
+        self.assertEqual(self.sent, [("hashB", None)])
+
+    def test_new_texter_without_code_matches_the_one_recent_tap(self):
+        self.tap("AAAAA", "fb.1.1.one")
+        self.tap("BBBBB", "fb.1.1.one")  # same visitor tapped twice
+        with patch.dict(os.environ, ENV):
+            self.report("hashF", None)
+            self.report("hashG", None)  # the tap was used up: next texter is phone only
+        self.assertEqual(self.sent, [("hashF", "fb.1.1.one"), ("hashG", None)])
+
+    def test_two_visitors_tapping_at_once_are_never_guessed(self):
+        self.tap("AAAAA", "fb.1.1.one")
+        self.tap("BBBBB", "fb.1.1.two")
+        with patch.dict(os.environ, ENV):
+            self.report("hashH", None)
+        self.assertEqual(self.sent, [("hashH", None)])
+
+    def test_old_taps_are_not_matched(self):
+        self.tap("AAAAA", "fb.1.1.one")
+        async def age():
+            async with billing_db._conn() as db:
+                await db.execute("UPDATE ad_clicks SET created_at = datetime('now', '-20 minutes')")
+                await db.commit()
+        run(age())
+        with patch.dict(os.environ, ENV):
+            self.report("hashI", None)
+        self.assertEqual(self.sent, [("hashI", None)])
+
+    def test_code_click_is_not_reused_for_the_next_texter(self):
+        self.tap("7KQ2M", "fb.1.1.one")
+        with patch.dict(os.environ, ENV):
+            self.report("hashJ", "7KQ2M")
+            self.report("hashK", None)
+        self.assertEqual(self.sent, [("hashJ", "fb.1.1.one"), ("hashK", None)])
+
+    def test_email_senders_are_never_reported(self):
+        with patch.dict(os.environ, ENV):
+            self.report("hashL", None, phone="mike@example.com")
         self.assertEqual(self.sent, [])
 
     def test_number_that_texted_before_is_not_reported(self):
@@ -150,7 +198,7 @@ class AdOnlyReportTests(TempDB):
             self.report("hashD", "7KQ2M")
         self.assertEqual(self.sent, [])
 
-    def test_click_older_than_7_days_is_ignored(self):
+    def test_click_older_than_7_days_is_not_attached(self):
         run(billing_db.save_ad_click("7KQ2M", CLICK["fbc"], None, None, None, None))
         async def age():
             async with billing_db._conn() as db:
@@ -159,7 +207,7 @@ class AdOnlyReportTests(TempDB):
         run(age())
         with patch.dict(os.environ, ENV):
             self.report("hashE", "7KQ2M")
-        self.assertEqual(self.sent, [])
+        self.assertEqual(self.sent, [("hashE", None)])
 
 
 class AdClickEndpointTests(TempDB):
@@ -202,7 +250,9 @@ class WebhookTests(TempDB):
             reported.append((code, was_new))
 
         payload = {"data": {"sender": "+13175550101", "text": "hey tanya (ref 7KQ2M)"}}
-        with patch.object(tanya_bot, "verify_blooio_signature", return_value=True), \
+        with patch.dict(os.environ, ENV), \
+             patch.object(tanya_bot, "VAULT_PATH", self.tmp.name), \
+             patch.object(tanya_bot, "verify_blooio_signature", return_value=True), \
              patch.object(tanya_bot, "handle_inbound_message", fake_handle), \
              patch.object(tanya_bot, "report_ad_text_to_meta", fake_report):
             async def go():
@@ -216,7 +266,55 @@ class WebhookTests(TempDB):
         self.assertEqual(seen_text, ["hey tanya"])
         self.assertEqual(reported, [("7KQ2M", True)])
 
-    def test_plain_text_is_untouched_and_not_reported(self):
+    def test_plain_text_from_a_new_number_is_reported_without_a_code(self):
+        reported = []
+
+        async def fake_handle(phone, text):
+            pass
+
+        async def fake_report(phone, ph, code, was_new):
+            reported.append((code, was_new))
+
+        with patch.dict(os.environ, ENV), \
+             patch.object(tanya_bot, "verify_blooio_signature", return_value=True), \
+             patch.object(tanya_bot, "handle_inbound_message", fake_handle), \
+             patch.object(tanya_bot, "VAULT_PATH", self.tmp.name), \
+             patch.object(tanya_bot, "report_ad_text_to_meta", fake_report):
+            async def go():
+                client = httpx.AsyncClient(transport=httpx.ASGITransport(app=tanya_bot._fastapi_app), base_url="http://bot")
+                await client.post("/webhook", json={"data": {"sender": "+13175550101", "text": "hey tanya"}},
+                                  headers={"x-blooio-event": "message.received"})
+                await asyncio.sleep(0.05)
+                await client.aclose()
+            run(go())
+        self.assertEqual(reported, [(None, True)])
+
+    def test_returning_client_is_not_reported(self):
+        reported = []
+
+        async def fake_handle(phone, text):
+            pass
+
+        async def fake_report(*a):
+            reported.append(a)
+
+        ph = tanya_bot.phone_to_hash("+13175550101")
+        (Path(self.tmp.name) / "02-Client-Sessions" / ph).mkdir(parents=True)
+        with patch.dict(os.environ, ENV), \
+             patch.object(tanya_bot, "verify_blooio_signature", return_value=True), \
+             patch.object(tanya_bot, "handle_inbound_message", fake_handle), \
+             patch.object(tanya_bot, "VAULT_PATH", self.tmp.name), \
+             patch.object(tanya_bot, "report_ad_text_to_meta", fake_report):
+            async def go():
+                client = httpx.AsyncClient(transport=httpx.ASGITransport(app=tanya_bot._fastapi_app), base_url="http://bot")
+                await client.post("/webhook", json={"data": {"sender": "+13175550101", "text": "hey tanya"}},
+                                  headers={"x-blooio-event": "message.received"})
+                await asyncio.sleep(0.05)
+                await client.aclose()
+            run(go())
+        self.assertEqual(reported, [])
+
+    def test_plain_text_is_untouched_and_not_reported_while_meta_is_off(self):
         seen_text, reported = [], []
 
         async def fake_handle(phone, text):
@@ -225,7 +323,8 @@ class WebhookTests(TempDB):
         async def fake_report(*a):
             reported.append(a)
 
-        with patch.object(tanya_bot, "verify_blooio_signature", return_value=True), \
+        with patch.dict(os.environ, OFF), \
+             patch.object(tanya_bot, "verify_blooio_signature", return_value=True), \
              patch.object(tanya_bot, "handle_inbound_message", fake_handle), \
              patch.object(tanya_bot, "report_ad_text_to_meta", fake_report):
             async def go():

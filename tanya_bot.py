@@ -1920,24 +1920,42 @@ def _session_one_completed_on_disk(phone_hash: str) -> bool:
         return False
 
 
-async def report_ad_text_to_meta(phone: str, phone_hash: str, code: str, was_new: bool) -> None:
-    """One Meta Lead when a brand-new number's first text carries a ref code from an ad click.
+AD_TAP_MATCH_MINUTES = 15
 
-    No code, unknown/expired code, or a number that has texted before -> nothing is sent.
+
+async def report_ad_text_to_meta(phone: str, phone_hash: str, code: str | None, was_new: bool) -> None:
+    """One Meta Lead per brand-new number (hashed phone; Meta credits the ad if it can match them).
+
+    The ad click is attached when known: from a "(ref XXXXX)" code, or when exactly one ad visitor
+    tapped "Text TanyaTalk" in the last AD_TAP_MATCH_MINUTES. Several visitors at once -> phone only,
+    never a guess. Numbers that texted before, and non-phone senders (emails), are never reported.
     No-op unless META_PIXEL_ID + META_CAPI_TOKEN are set.
     """
     try:
         if not was_new or not meta_capi.enabled():
             return
-        click = await billing_db.get_ad_click(code)
-        if not click or not click.get("fbc"):
-            logger.info("Ref code %s on first text from %s has no ad click on file; no Meta Lead", code, phone_hash[:12])
+        if "@" in phone or len(meta_capi.phone_digits(phone)) < 11:
             return
         if not await billing_db.claim_meta_lead(phone_hash):
             return
+        click = await billing_db.get_ad_click(code) if code else None
+        if click and click.get("fbc"):
+            await billing_db.mark_ad_click_claimed(code)
+            how = f"ref code {code}"
+        else:
+            click = await billing_db.claim_recent_ad_click(AD_TAP_MATCH_MINUTES)
+            how = "the one recent ad tap" if click else "phone only"
+        logger.info("Meta Lead for new texter %s: matched by %s", phone_hash[:12], how)
         await meta_capi.send_lead(phone, phone_hash, click)
     except Exception:
         logger.warning("Meta Lead report failed for %s", phone_hash[:12], exc_info=True)
+
+
+async def _is_brand_new_number(phone_hash: str) -> bool:
+    """Never onboarded and no session folder in the vault (older clients predate the onboard table)."""
+    if await billing_db.get_onboarded_at(phone_hash) is not None:
+        return False
+    return not (Path(VAULT_PATH) / "02-Client-Sessions" / phone_hash).exists()
 
 
 def is_returning_client(phone_hash: str) -> bool:
@@ -5410,13 +5428,15 @@ async def blooio_webhook_endpoint(request: Request) -> Response:
         return Response(status_code=200)
     if phone and not is_group:
         if text:
-            # Ad visitors' prefilled text carries "(ref XXXXX)": report it to Meta, hide it from Tanya.
+            # Older site versions prefilled "(ref XXXXX)": use it to match the ad click, hide it from Tanya.
             ref_code, text = meta_capi.extract_ref_code(text)
             if ref_code:
-                ph_ref = phone_to_hash(phone)
-                was_new = await billing_db.get_onboarded_at(ph_ref) is None
-                asyncio.ensure_future(report_ad_text_to_meta(normalize_phone(phone), ph_ref, ref_code, was_new))
                 text = text or "hey tanya"
+            # Every brand-new number is reported to Meta once (checked before the message is handled,
+            # so the first text still counts as new).
+            ph_new = phone_to_hash(phone)
+            if meta_capi.enabled() and await _is_brand_new_number(ph_new):
+                asyncio.ensure_future(report_ad_text_to_meta(normalize_phone(phone), ph_new, ref_code, True))
             asyncio.ensure_future(handle_inbound_message(phone, text))
         else:
             # No text — voice note or media attachment. Route through session logic

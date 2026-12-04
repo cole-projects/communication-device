@@ -105,6 +105,9 @@ async def init_db() -> None:
             if not await _column_exists(db, "paid_access", "expires_at"):
                 await db.execute("ALTER TABLE paid_access ADD COLUMN expires_at TEXT")
                 await db.commit()
+            if not await _column_exists(db, "ad_clicks", "claimed"):
+                await db.execute("ALTER TABLE ad_clicks ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0")
+                await db.commit()
         _initialized = True
         logger.info("billing.db initialized at %s", _DB_PATH)
 
@@ -587,6 +590,36 @@ async def get_ad_click(code: str) -> dict | None:
     if not row:
         return None
     return dict(zip(("fbc", "fbp", "ip", "user_agent", "url", "created_at"), row))
+
+
+async def mark_ad_click_claimed(code: str) -> None:
+    """A texter was matched to this click: it can't be matched to anyone else."""
+    async with _conn() as db:
+        await db.execute("UPDATE ad_clicks SET claimed = 1 WHERE code = ?", (code,))
+        await db.commit()
+
+
+async def claim_recent_ad_click(minutes: int = 15) -> dict | None:
+    """The ad click behind a brand-new texter whose text has no ref code.
+
+    Looks at unclaimed taps from the last `minutes`. Only when they all come from ONE ad visitor (one
+    click id; repeat taps by the same person share it) is that click returned and marked claimed.
+    Zero visitors, or several at once, returns None, so a texter is never paired with the wrong click.
+    """
+    async with _conn() as db:
+        async with db.execute(
+            "SELECT code, fbc, fbp, ip, user_agent, url, created_at FROM ad_clicks "
+            "WHERE claimed = 0 AND created_at >= datetime('now', ?) ORDER BY created_at DESC",
+            (f"-{int(minutes)} minutes",),
+        ) as cur:
+            rows = await cur.fetchall()
+        if not rows or len({r[1] for r in rows}) != 1:
+            return None
+        await db.execute(
+            "UPDATE ad_clicks SET claimed = 1 WHERE fbc = ? AND claimed = 0", (rows[0][1],)
+        )
+        await db.commit()
+    return dict(zip(("code", "fbc", "fbp", "ip", "user_agent", "url", "created_at"), rows[0]))
 
 
 async def record_new_user_onboard(phone_hash: str) -> None:
