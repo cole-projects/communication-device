@@ -75,8 +75,9 @@ STRIPE_SUBSCRIPTION_PRICE_ID = os.getenv("STRIPE_SUBSCRIPTION_PRICE_ID", "").str
 # Black Friday sale. While BLACK_FRIDAY_CODE is set and it is before PROMO_END, the subscription
 # checkout link has the Black Friday coupon already applied ($21 -> $10/month for life, so Stripe
 # shows $10.00 up top) and price texts mention the sale. Clients whose free trial started before
-# PROMO_END keep the offer for PROMO_GRACE_HOURS after it. After that everything reverts to $21
-# on its own; unset BLACK_FRIDAY_CODE to end it early.
+# PROMO_END keep the offer for PROMO_GRACE_HOURS after it. After that it switches off on its own.
+# Over since Dec 2026, and the regular price is now $10/month. Don't turn this back on as is: its
+# $11-off coupon would make the $10 price free.
 BLACK_FRIDAY_CODE = os.getenv("BLACK_FRIDAY_CODE", "").strip()
 # The Stripe coupon behind the code (its ID is also BLACKFRIDAY unless overridden).
 BLACK_FRIDAY_COUPON_ID = os.getenv("BLACK_FRIDAY_COUPON_ID", BLACK_FRIDAY_CODE).strip()
@@ -161,7 +162,7 @@ def post_free_trial_block_message(promo: bool) -> str:
     if promo:
         return "If you'd like to keep going, " + _black_friday_offer() + "Reply yes and I'll send you the link."
     return (
-        "If you'd like to use TanyaTalk, it's $21 a month for 250 messages. "
+        "If you'd like to use TanyaTalk, it's $10 a month for 250 messages. "
         "Reply yes and I'll send you the link."
     )
 POST_TRIAL_RESET_DENIED_MESSAGE = (
@@ -241,7 +242,7 @@ def pricing_inquiry_response(promo: bool) -> str:
             "You can see everything included at tanya-talk.com."
         )
     return (
-        "You get 15 free messages to start. After that, TanyaTalk is $21/month for 250 messages, 24/7 access, "
+        "You get 15 free messages to start. After that, TanyaTalk is $10/month for 250 messages, 24/7 access, "
         "and personal follow-up texts a couple days after your sessions. "
         "You can see everything included at tanya-talk.com."
     )
@@ -276,7 +277,7 @@ def free_trial_close_text(promo: bool) -> str:
         )
     return (
         "Unfortunately, this is where our time wraps up. That was a great session. "
-        "If you want to keep going, it's $21 a month for 250 messages. "
+        "If you want to keep going, it's $10 a month for 250 messages. "
         "Reply yes and I'll send you the link."
     )
 
@@ -2372,7 +2373,7 @@ def build_static_prompt(
         "That includes 250 messages, 24/7 access, and personal "
         "follow-up texts after your sessions. You can see everything at tanya-talk.com."
         if promo
-        else "You get 15 free messages to start. After that it's $21 a month for 250 messages, 24/7 access, "
+        else "You get 15 free messages to start. After that it's $10 a month for 250 messages, 24/7 access, "
         "and personal follow-up texts after your sessions. You can see everything at tanya-talk.com."
     )
 
