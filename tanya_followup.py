@@ -28,6 +28,8 @@ from anthropic import AsyncAnthropic
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
+import crisis
+
 logger = logging.getLogger(__name__)
 
 
@@ -616,7 +618,7 @@ async def handle_mini_session_turn(phone: str, user_text: str) -> None:
             response = await _claude_create(_claude,
                 model=_claude_haiku_model,
                 max_tokens=300,
-                system=sys,
+                system=f"{crisis.CRISIS_PROMPT}\n\n---\n\n{sys}",
                 messages=ctxm.history[-8:],
             )
             raw = response.content[0].text.strip()
@@ -646,7 +648,7 @@ async def handle_mini_session_turn(phone: str, user_text: str) -> None:
         response = await _claude_create(_claude,
             model=_claude_haiku_model,
             max_tokens=200,
-            system=sys,
+            system=f"{crisis.CRISIS_PROMPT}\n\n---\n\n{sys}",
             messages=ctxm.history[-8:],
         )
         raw = response.content[0].text.strip()
