@@ -87,7 +87,6 @@ class World:
                  patch.object(tb, "blooio_typing_off", AsyncMock()), \
                  patch.object(tb, "_claude_create", self.claude), \
                  patch.object(tb, "get_stripe_customer_name", AsyncMock(return_value="Client")), \
-                 patch.object(tb, "promo_applies", AsyncMock(return_value=False)), \
                  patch.object(tb, "start_cache_warming", lambda *a, **k: None), \
                  patch.object(tb, "record_coaching_usage", lambda *a, **k: None), \
                  patch.object(tb, "update_client_profile", AsyncMock()), \
@@ -260,7 +259,7 @@ class CrisisTests(unittest.TestCase):
     # --- everyone else is unaffected ---
     def test_ordinary_15th_message_still_gets_the_offer(self):
         w = self.go("work was rough", setup=trial_at_14)
-        self.assertEqual(w.sent, [tb.free_trial_close_text(False)])
+        self.assertEqual(w.sent, [tb.FREE_TRIAL_CLOSE_TEXT])
         self.assertFalse(w.flagged)
 
     def test_ordinary_text_still_gets_frameworks(self):

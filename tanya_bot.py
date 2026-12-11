@@ -74,17 +74,6 @@ TIMED_ACCESS_DAYS = int(os.getenv("TIMED_ACCESS_DAYS", "60"))
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
 STRIPE_TOPUP_PRICE_ID = os.getenv("STRIPE_TOPUP_PRICE_ID", "").strip()
 STRIPE_SUBSCRIPTION_PRICE_ID = os.getenv("STRIPE_SUBSCRIPTION_PRICE_ID", "").strip()
-# Black Friday sale. While BLACK_FRIDAY_CODE is set and it is before PROMO_END, the subscription
-# checkout link has the Black Friday coupon already applied ($21 -> $10/month for life, so Stripe
-# shows $10.00 up top) and price texts mention the sale. Clients whose free trial started before
-# PROMO_END keep the offer for PROMO_GRACE_HOURS after it. After that it switches off on its own.
-# Over since Dec 2026, and the regular price is now $10/month. Don't turn this back on as is: its
-# $11-off coupon would make the $10 price free.
-BLACK_FRIDAY_CODE = os.getenv("BLACK_FRIDAY_CODE", "").strip()
-# The Stripe coupon behind the code (its ID is also BLACKFRIDAY unless overridden).
-BLACK_FRIDAY_COUPON_ID = os.getenv("BLACK_FRIDAY_COUPON_ID", BLACK_FRIDAY_CODE).strip()
-PROMO_END = datetime.datetime.fromisoformat(os.getenv("PROMO_END", "2026-12-01T23:59:59-05:00").strip())
-PROMO_GRACE_HOURS = float(os.getenv("PROMO_GRACE_HOURS", "48"))
 # Blooio iMessage API
 BLOOIO_API_KEY = os.getenv("BLOOIO_API_KEY", "").strip()
 BLOOIO_WEBHOOK_SECRET = os.getenv("BLOOIO_WEBHOOK_SECRET", "").strip()
@@ -153,20 +142,10 @@ FREE_TRIAL_90_WARNING = (
     "Quick heads up, you have used most of your free back and forth with me. "
     "After a couple more messages from you, I will share how to keep going with TanyaTalk."
 )
-def _black_friday_offer() -> str:
-    return (
-        "TanyaTalk is on sale for Black Friday. Lock in $10 a month for life instead of $21, "
-        "with 250 messages a month. "
-    )
-
-
-def post_free_trial_block_message(promo: bool) -> str:
-    if promo:
-        return "If you'd like to keep going, " + _black_friday_offer() + "Reply yes and I'll send you the link."
-    return (
-        "If you'd like to use TanyaTalk, it's $10 a month for 250 messages. "
-        "Reply yes and I'll send you the link."
-    )
+POST_FREE_TRIAL_BLOCK_MESSAGE = (
+    "If you'd like to use TanyaTalk, it's $10 a month for 250 messages. "
+    "Reply yes and I'll send you the link."
+)
 POST_TRIAL_RESET_DENIED_MESSAGE = (
     "That cannot start another free session. Your trial is complete. "
     "Subscribe through TanyaTalk when you are ready, and we continue from there. "
@@ -234,20 +213,11 @@ SERVICE_INQUIRY_RESPONSE = (
     "You can learn more at tanya-talk.com."
 )
 
-def pricing_inquiry_response(promo: bool) -> str:
-    if promo:
-        return (
-            "You get 15 free messages to start. After that, TanyaTalk is normally $21/month, but for Black Friday "
-            "you can lock in $10/month for life. "
-            "That includes 250 messages a month, 24/7 access, "
-            "and personal follow-up texts a couple days after your sessions. "
-            "You can see everything included at tanya-talk.com."
-        )
-    return (
-        "You get 15 free messages to start. After that, TanyaTalk is $10/month for 250 messages, 24/7 access, "
-        "and personal follow-up texts a couple days after your sessions. "
-        "You can see everything included at tanya-talk.com."
-    )
+PRICING_INQUIRY_RESPONSE = (
+    "You get 15 free messages to start. After that, TanyaTalk is $10/month for 250 messages, 24/7 access, "
+    "and personal follow-up texts a couple days after your sessions. "
+    "You can see everything included at tanya-talk.com."
+)
 
 OPENER_INTRO = (
     "Hi, I'm TanyaTalk. I'm built on Tanya's years of helping people work through what's on their mind, "
@@ -271,42 +241,11 @@ OPENER_INTRO = (
 # Brief pause between separate new-client opener bubbles (after typing delay).
 NEW_CLIENT_OPENER_BEAT_SEC = 1.0
 
-def free_trial_close_text(promo: bool) -> str:
-    if promo:
-        return (
-            "Unfortunately, this is where our time wraps up. That was a great session. "
-            "If you want to keep going, " + _black_friday_offer() + "Reply yes and I'll send you the link."
-        )
-    return (
-        "Unfortunately, this is where our time wraps up. That was a great session. "
-        "If you want to keep going, it's $10 a month for 250 messages. "
-        "Reply yes and I'll send you the link."
-    )
-
-
-async def promo_applies(phone: str) -> bool:
-    """True if this client should get the Black Friday price right now."""
-    if not BLACK_FRIDAY_CODE:
-        return False
-    now = datetime.datetime.now(timezone.utc)
-    if now <= PROMO_END:
-        return True
-    if now > PROMO_END + datetime.timedelta(hours=PROMO_GRACE_HOURS):
-        return False
-    # Grace window: honor the sale for clients whose trial started before it ended.
-    try:
-        started = await billing_db.get_onboarded_at(phone_to_hash(phone))
-    except Exception as e:
-        logger.warning("Promo grace lookup failed: %s", e)
-        return False
-    return started is not None and started <= PROMO_END
-
-
-async def checkout_code_reminder(phone: str) -> str:
-    """Line added to the checkout-link text during the sale."""
-    if await promo_applies(phone):
-        return " Your Black Friday price is already applied, $10 a month for life."
-    return ""
+FREE_TRIAL_CLOSE_TEXT = (
+    "Unfortunately, this is where our time wraps up. That was a great session. "
+    "If you want to keep going, it's $10 a month for 250 messages. "
+    "Reply yes and I'll send you the link."
+)
 
 FREE_TRIAL_STRIPE_DECLINED = (
     "That's completely okay. Whenever you feel ready, I'll be right here. "
@@ -2358,7 +2297,6 @@ def build_static_prompt(
     client_profile: str = "",
     session_outline: str = "",
     becoming_you_phase_line: str | None = None,
-    promo: bool = False,
 ) -> str:
     """Static portion of the system prompt — identical for every message in a session.
     Sent with cache_control so Anthropic caches it after the first call."""
@@ -2379,12 +2317,7 @@ def build_static_prompt(
         )
     blend = coaching_teaching_blend_instruction()
     pricing_answer = (
-        "You get 15 free messages to start. After that it's normally $21 a month, but for Black Friday "
-        "you can lock in $10 a month for life. The discount is applied automatically at checkout. "
-        "That includes 250 messages, 24/7 access, and personal "
-        "follow-up texts after your sessions. You can see everything at tanya-talk.com."
-        if promo
-        else "You get 15 free messages to start. After that it's $10 a month for 250 messages, 24/7 access, "
+        "You get 15 free messages to start. After that it's $10 a month for 250 messages, 24/7 access, "
         "and personal follow-up texts after your sessions. You can see everything at tanya-talk.com."
     )
 
@@ -4138,7 +4071,7 @@ async def session_timeout_task(phone: str, *, delay_seconds: float | None = None
     if ended_quietly:
         return
     if ended and not await _in_crisis(phone):
-        close_text = free_trial_close_text(await promo_applies(phone)) if is_ft else SESSION_CLOSE_CONFIRMATION
+        close_text = FREE_TRIAL_CLOSE_TEXT if is_ft else SESSION_CLOSE_CONFIRMATION
         try:
             await blooio_send_message(phone, close_text)
         except Exception:
@@ -4225,7 +4158,7 @@ async def perform_session_close(phone: str, user_text: str) -> bool:
         is_ft = await in_first_free_trial_session(phone)
         ft_count = free_trial_user_msg_count.get(phone, 0)
         is_quiet_dabble = is_ft and ft_count < FREE_TRIAL_MIN_MSGS_FOR_CLOSE
-        close_text = free_trial_close_text(await promo_applies(phone)) if (is_ft and not is_quiet_dabble) else SESSION_CLOSE_CONFIRMATION
+        close_text = FREE_TRIAL_CLOSE_TEXT if (is_ft and not is_quiet_dabble) else SESSION_CLOSE_CONFIRMATION
 
         client_name = client_names.get(phone, "Client")
         user_close = user_text.strip() or "end session"
@@ -4347,7 +4280,7 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
         if not in_crisis and await should_block_unpaid_after_free_trial(phone):
             if awaiting_stripe_confirmation.get(phone):
                 if _is_pricing_or_product_question(user_text):
-                    await blooio_send_message(phone, pricing_inquiry_response(await promo_applies(phone)))
+                    await blooio_send_message(phone, PRICING_INQUIRY_RESPONSE)
                     await blooio_send_message(phone, "Just reply yes whenever you're ready and I'll send you the link.")
                 else:
                     intent = await classify_stripe_confirmation_intent(phone, user_name, user_text)
@@ -4368,13 +4301,13 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                                         logger.error("Checkout URL failed after retry: %s", e)
                             if checkout_url:
                                 stripe_checkout_sent[phone] = True
-                                await blooio_send_message(phone, f"Here you go. Come back whenever you are ready and we will pick up right where we left off." + await checkout_code_reminder(phone) + f"\n\n{checkout_url}")
+                                await blooio_send_message(phone, f"Here you go. Come back whenever you are ready and we will pick up right where we left off.\n\n{checkout_url}")
                             else:
                                 awaiting_stripe_confirmation[phone] = True
                                 await blooio_send_message(phone, "Having a small tech hiccup. Text me back in a minute and I'll send you the link.")
                         elif STRIPE_PAYMENT_LINK:
                             stripe_checkout_sent[phone] = True
-                            await blooio_send_message(phone, f"Here you go. Come back whenever you are ready." + await checkout_code_reminder(phone) + f"\n\n{STRIPE_PAYMENT_LINK}")
+                            await blooio_send_message(phone, f"Here you go. Come back whenever you are ready.\n\n{STRIPE_PAYMENT_LINK}")
                     elif intent == "negative":
                         awaiting_stripe_confirmation.pop(phone, None)
                         stripe_declined_at[phone] = asyncio.get_event_loop().time()
@@ -4389,13 +4322,13 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                 if recently_declined and _is_post_decline_acknowledgment(user_text):
                     await blooio_send_message(phone, "Of course. I'll be right here when you're ready.")
                 elif recently_declined and _is_pricing_or_product_question(user_text):
-                    await blooio_send_message(phone, pricing_inquiry_response(await promo_applies(phone)))
+                    await blooio_send_message(phone, PRICING_INQUIRY_RESPONSE)
                     awaiting_stripe_confirmation[phone] = True
                     await blooio_send_message(phone, "Just reply yes whenever you're ready and I'll send you the link.")
                 else:
                     stripe_checkout_sent.pop(phone, None)
                     awaiting_stripe_confirmation[phone] = True
-                    await blooio_send_message(phone, post_free_trial_block_message(await promo_applies(phone)))
+                    await blooio_send_message(phone, POST_FREE_TRIAL_BLOCK_MESSAGE)
             return
 
         session_turn_anchor_time = asyncio.get_event_loop().time()
@@ -4465,7 +4398,7 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
             }
 
         if in_ft and n_ft == FREE_TRIAL_USER_MESSAGE_CAP:
-            ft_close_text = free_trial_close_text(await promo_applies(phone))
+            ft_close_text = FREE_TRIAL_CLOSE_TEXT
             conversations[phone].append({"role": "assistant", "content": ft_close_text})
             if len(conversations[phone]) > MAX_HISTORY * 2:
                 conversations[phone] = conversations[phone][-(MAX_HISTORY * 2):]
@@ -4622,7 +4555,6 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
         phase_line = becoming_you_phase_for_prompt(client_profile)
         static_prompt = build_static_prompt(
             client_profile, session_outlines.get(phone, ""), phase_line,
-            promo=await promo_applies(phone),
         )
         _cached_static_prompts[phone] = static_prompt
         start_cache_warming(phone)
@@ -4930,7 +4862,7 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
         async with lock:
             # Answer product/pricing questions naturally rather than running them through the classifier.
             if _is_pricing_or_product_question(user_text):
-                await blooio_send_message(phone, pricing_inquiry_response(await promo_applies(phone)))
+                await blooio_send_message(phone, PRICING_INQUIRY_RESPONSE)
                 await blooio_send_message(phone, "Just reply yes whenever you're ready and I'll send you the link.")
             else:
                 intent = await classify_stripe_confirmation_intent(phone, user_name, user_text)
@@ -4953,7 +4885,7 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
                             stripe_checkout_sent[phone] = True
                             await blooio_send_message(
                                 phone,
-                                f"Here you go. Come back whenever you are ready and we will pick up right where we left off." + await checkout_code_reminder(phone) + f"\n\n{checkout_url}",
+                                f"Here you go. Come back whenever you are ready and we will pick up right where we left off.\n\n{checkout_url}",
                             )
                         else:
                             awaiting_stripe_confirmation[phone] = True
@@ -4962,7 +4894,7 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
                         stripe_checkout_sent[phone] = True
                         await blooio_send_message(
                             phone,
-                            f"Here you go. Come back whenever you are ready." + await checkout_code_reminder(phone) + f"\n\n{STRIPE_PAYMENT_LINK}",
+                            f"Here you go. Come back whenever you are ready.\n\n{STRIPE_PAYMENT_LINK}",
                         )
                 elif intent == "negative":
                     awaiting_stripe_confirmation.pop(phone, None)
@@ -5170,10 +5102,6 @@ async def create_topup_checkout_url(phone: str) -> str:
 async def create_subscription_checkout_url(phone: str) -> str:
     import stripe as stripe_lib
     stripe_lib.api_key = STRIPE_SECRET_KEY
-    def note(text: str) -> dict:
-        # Shown right above the Subscribe button.
-        return {"custom_text": {"submit": {"message": text}}}
-
     params = dict(
         line_items=[{"price": STRIPE_SUBSCRIPTION_PRICE_ID, "quantity": 1}],
         mode="subscription",
@@ -5182,28 +5110,16 @@ async def create_subscription_checkout_url(phone: str) -> str:
         metadata={"phone": phone, "product_type": "subscription"},
         success_url="https://stripe.com",
         cancel_url="https://stripe.com",
+        allow_promotion_codes=True,
     )
-    cancel_note = "Cancel anytime by texting 'cancel subscription.'"
-    attempts = []
-    if await promo_applies(phone) and BLACK_FRIDAY_COUPON_ID:
-        # Coupon pre-applied: Stripe shows $10.00 up top with the $11 discount line.
-        # (Stripe hides the promo code box when a discount is pre-applied.)
-        attempts.append({"discounts": [{"coupon": BLACK_FRIDAY_COUPON_ID}], **note(cancel_note)})
-        # Fallback if the coupon is rejected: let them type the code instead.
-        attempts.append({
-            "allow_promotion_codes": True,
-            **note(f"Black Friday: tap Add promotion code and enter {BLACK_FRIDAY_CODE} for $10/month for life."),
-        })
-    else:
-        attempts.append({"allow_promotion_codes": True, **note(cancel_note)})
-    for extra in attempts:
-        try:
-            session = await asyncio.to_thread(stripe_lib.checkout.Session.create, **params, **extra)
-            return session.url
-        except Exception as e:
-            # Never lose the link over the discount or the note.
-            logger.error("Subscription checkout attempt failed, trying a simpler link: %s", e)
-    session = await asyncio.to_thread(stripe_lib.checkout.Session.create, allow_promotion_codes=True, **params)
+    # Shown right above the Subscribe button.
+    note = {"submit": {"message": "Cancel anytime by texting 'cancel subscription.'"}}
+    try:
+        session = await asyncio.to_thread(stripe_lib.checkout.Session.create, **params, custom_text=note)
+    except Exception as e:
+        # Never lose the link over the note.
+        logger.error("Subscription checkout attempt failed, trying a simpler link: %s", e)
+        session = await asyncio.to_thread(stripe_lib.checkout.Session.create, **params)
     return session.url
 
 
