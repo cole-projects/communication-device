@@ -2177,7 +2177,9 @@ async def select_frameworks_via_claude(
         lines = response.content[0].text.strip().splitlines()
         selected: list[str] = []
         for line in lines:
-            name = line.strip().lstrip("- 0123456789.").strip()
+            # Drop a list marker ("1. ", "- ") but keep digits that belong to the filename,
+            # e.g. "4 step reset.md".
+            name = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", line.strip()).strip("` ")
             if name in FRAMEWORK_DESCRIPTIONS and name not in selected:
                 selected.append(name)
         if selected:
