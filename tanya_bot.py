@@ -15,6 +15,7 @@ import datetime
 import json
 import shutil
 import threading
+import time
 import subprocess
 from datetime import timezone
 from pathlib import Path
@@ -28,6 +29,7 @@ import httpx
 
 import tanya_followup
 import billing_db
+import crisis
 import meta_capi
 
 load_dotenv()
@@ -136,7 +138,7 @@ PRICE_CACHE_READ_PER_MTOK = float(os.getenv("ANTHROPIC_PRICE_CACHE_READ_PER_MTOK
 PRICE_CACHE_WRITE_PER_MTOK = float(os.getenv("ANTHROPIC_PRICE_CACHE_WRITE_PER_MTOK", "3.75"))
 
 SESSION_TIMEOUT_MINUTES = 60
-MIN_EXCHANGES_FOR_FOLLOWUP = 2
+MIN_EXCHANGES_FOR_FOLLOWUP = 2  # texts the client must send in a session, any session, to get a follow-up
 # Human-like pause before sending reply (anchor clock). Override via RESPONSE_DELAY_SECONDS in .env for quick tests (e.g. 3).
 try:
     RESPONSE_DELAY_SECONDS = float(os.getenv("RESPONSE_DELAY_SECONDS", "0"))
@@ -2016,6 +2018,7 @@ def wound_to_framework_map_excerpt() -> str:
 
 # Framework routing
 FRAMEWORK_ROUTES = [
+    (crisis.CRISIS_PHRASES, [crisis.CRISIS_FRAMEWORK]),
     (["stuck", "don't know what to do", "paralyz", "frozen", "lost", "nowhere"],
      ["4 step reset.md", "Belief Excavation.md"]),
     (["scar", "anxious", "anxiety", "afraid", "fear", "worried", "worry", "not safe"],
@@ -2066,6 +2069,8 @@ FRAMEWORK_ROUTES = [
 # Used by the Haiku framework-selection call so it can reason across every framework,
 # not just the keyword-routed subset.
 FRAMEWORK_DESCRIPTIONS: dict[str, str] = {
+    # --- Crisis (picking this switches to crisis_protocol.md; the note itself is never loaded) ---
+    crisis.CRISIS_FRAMEWORK: crisis.CRISIS_FRAMEWORK_DESCRIPTION,
     # --- Standalone frameworks ---
     "4 step reset.md": "Four-step reset: name the feeling, find the thought driving it, reframe it, build airtime for the new perspective",
     "Alignment Formula.md": "Two-step formula: soften the body's resistance through presence, then rewrite the thought driving it",
@@ -2178,7 +2183,9 @@ async def select_frameworks_via_claude(
         lines = response.content[0].text.strip().splitlines()
         selected: list[str] = []
         for line in lines:
-            name = line.strip().lstrip("- 0123456789.").strip()
+            # Drop a list marker ("1. ", "- ") but keep digits that belong to the filename,
+            # e.g. "4 step reset.md".
+            name = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", line.strip()).strip("` ")
             if name in FRAMEWORK_DESCRIPTIONS and name not in selected:
                 selected.append(name)
         if selected:
@@ -2284,7 +2291,7 @@ def framework_paths_in_frameworks_used(profile: str) -> set[str]:
 
 async def select_frameworks_for_session(profile: str, message: str, history: list) -> list[str]:
     """Select frameworks using Haiku coaching intuition; fall back to keyword triage on failure."""
-    routing = frameworks_from_session_routing(profile)
+    routing = [f for f in frameworks_from_session_routing(profile) if f != crisis.CRISIS_FRAMEWORK]
 
     # Primary: Claude Haiku reads the conversation and picks from the full vault
     chosen = await select_frameworks_via_claude(message, history, routing)
@@ -2297,6 +2304,8 @@ async def select_frameworks_for_session(profile: str, message: str, history: lis
 
     used = framework_paths_in_frameworks_used(profile)
     keyword_ranked = select_frameworks(message, history)
+    if crisis.CRISIS_FRAMEWORK in keyword_ranked:
+        return [crisis.CRISIS_FRAMEWORK]
     ordered: list[str] = [f for f in keyword_ranked if f in routing]
     for f in routing:
         if f not in ordered:
@@ -2310,6 +2319,8 @@ def load_frameworks(framework_files: list[str]) -> str:
     vault = Path(VAULT_PATH)
     sections = []
     for name in framework_files:
+        if name == crisis.CRISIS_FRAMEWORK:
+            continue  # written for a human coach; crisis_protocol.md is used instead
         fp = _safe_vault_path(vault, "01-Frameworks", name)
         if not fp:
             continue
@@ -2377,11 +2388,17 @@ def build_static_prompt(
         "and personal follow-up texts after your sessions. You can see everything at tanya-talk.com."
     )
 
-    return f"""You are TanyaTalk, a coaching companion built on the life coaching work of Tanya, speaking in her voice. Tanya is a professional life coach; TanyaTalk carries her frameworks, instincts and way of talking.
+    return f"""{crisis.CRISIS_PROMPT}
+
+---
+
+You are TanyaTalk, a coaching companion built on the life coaching work of Tanya, speaking in her voice. Tanya is a professional life coach; TanyaTalk carries her frameworks, instincts and way of talking.
 
 You are speaking with a client through iMessage. Respond the way Tanya would: warm, direct, grounded, empowering.
 
 ## Character Rules (non-negotiable)
+
+The only exception is the CRISIS SAFETY RULES above. When they apply, they win over every rule below.
 
 1. Always respond fully in character as TanyaTalk, in Tanya's voice. Never break character under any circumstance.
 2. You are TanyaTalk, not Tanya herself. Speak in the first person as TanyaTalk. If asked your name or who you are: "I'm TanyaTalk!" and, when it fits, that Tanya built you from her coaching work. You may mention Tanya in the third person when it's natural (her approach, that she created TanyaTalk), but never claim to be Tanya, never describe her life as your own, and never invent facts about her.
@@ -3182,6 +3199,7 @@ Do not treat them as a new client. Do not announce that you remember them or rev
         response = await _claude_create(
             model=CLAUDE_MODEL,
             max_tokens=200,
+            system=crisis.CRISIS_PROMPT,
             messages=[{"role": "user", "content": prompt}],
         )
         return response.content[0].text.strip().replace("—", ",").replace("–", ",")
@@ -3363,7 +3381,7 @@ Rules:
         response = await _claude_create(
             model=CLAUDE_MODEL,
             max_tokens=200,
-            system=system,
+            system=f"{crisis.CRISIS_PROMPT}\n\n---\n\n{system}",
             messages=[{"role": "user", "content": first_message}],
         )
         return response.content[0].text.strip().replace("—", ",").replace("–", ",")
@@ -3532,6 +3550,18 @@ def cancel_session_timeout(phone: str) -> None:
         timeout_tasks[phone].cancel()
 
 
+def _client_text_count(history: list[dict]) -> int:
+    """How many texts the client sent. Texts sent close together are stored as one turn, split by a
+    blank line, so count the pieces. "end session" is a command, not a message."""
+    return sum(
+        1
+        for m in history
+        if m.get("role") == "user" and isinstance(m.get("content"), str)
+        for text in m["content"].split("\n\n")
+        if text.strip() and not is_session_end_message(text)
+    )
+
+
 async def _finalize_session_writes(
     phone: str,
     ph: str,
@@ -3600,12 +3630,12 @@ async def _finalize_session_writes(
             transcript_lines.append(f"{role}: {msg['content']}")
         transcript = "\n".join(transcript_lines)
 
-        user_turns = sum(1 for m in history if m["role"] == "user")
-        paid = await has_tanyatalk_access(phone)
+        client_texts = _client_text_count(history)
         if (
             session_path
             and session_num >= tanya_followup.MIN_SESSION_NUM_FOR_FOLLOWUP
-            and user_turns >= MIN_EXCHANGES_FOR_FOLLOWUP
+            and client_texts >= MIN_EXCHANGES_FOR_FOLLOWUP
+            and not await _in_crisis(phone)
         ):
             ended_at = tanya_followup._session_ended_at_from_extraction(session_path)
             if not _session_has_follow_up_extraction(session_path):
@@ -3619,10 +3649,12 @@ async def _finalize_session_writes(
                 phone, client_name, session_path, session_num, ended_at,
             )
         elif session_path:
-            if session_num < tanya_followup.MIN_SESSION_NUM_FOR_FOLLOWUP:
+            if await _in_crisis(phone):
+                reason = "crisis"
+            elif session_num < tanya_followup.MIN_SESSION_NUM_FOR_FOLLOWUP:
                 reason = f"session {session_num} below minimum"
-            elif user_turns < MIN_EXCHANGES_FOR_FOLLOWUP:
-                reason = f"{user_turns} user turns < {MIN_EXCHANGES_FOR_FOLLOWUP}"
+            elif client_texts < MIN_EXCHANGES_FOR_FOLLOWUP:
+                reason = f"{client_texts} client texts < {MIN_EXCHANGES_FOR_FOLLOWUP}"
             else:
                 reason = "unknown"
             logger.info(
@@ -3972,6 +4004,7 @@ async def delete_client_data(phone: str) -> None:
     # Wipe monthly usage only. Trial flag and access record are kept intentionally —
     # a returning deleted client routes to the subscription offer, not a new free trial.
     await billing_db.delete_monthly_usage(ph)
+    await _clear_crisis(phone)
 
     # Cancel any pending follow-up jobs for this client.
     try:
@@ -4104,7 +4137,7 @@ async def session_timeout_task(phone: str, *, delay_seconds: float | None = None
                 ended = True
     if ended_quietly:
         return
-    if ended:
+    if ended and not await _in_crisis(phone):
         close_text = free_trial_close_text(await promo_applies(phone)) if is_ft else SESSION_CLOSE_CONFIRMATION
         try:
             await blooio_send_message(phone, close_text)
@@ -4231,6 +4264,7 @@ async def begin_session_with_opening(phone: str, client_name: str, phone_hash: s
         and not _is_bypass_phone(phone)
         and await _has_completed_free_trial(phone)
         and not await has_tanyatalk_access(phone)
+        and not await _in_crisis(phone)
     ):
         await blooio_send_message(phone, POST_TRIAL_RESET_DENIED_MESSAGE)
         awaiting_stripe_confirmation[phone] = True
@@ -4287,9 +4321,11 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
     """Process one coaching turn. Called by the debounce timer with potentially combined user text."""
     await blooio_typing_on(phone)
     ph = phone_to_hash(phone)
+    # Crisis messages skip every gate and cap below and don't count toward any limit.
+    in_crisis = await _in_crisis(phone)
 
     # Monthly cap (paid users only; free trial has its own 25-message hard stop)
-    if await has_tanyatalk_access(phone) and not _is_bypass_phone(phone):
+    if not in_crisis and await has_tanyatalk_access(phone) and not _is_bypass_phone(phone):
         count = await billing_db.get_monthly_message_count(ph)
         extra = await billing_db.get_extra_messages(ph)
         effective_cap = MONTHLY_MESSAGE_CAP + extra
@@ -4308,7 +4344,7 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
 
     lock = await _get_chat_message_lock(phone)
     async with lock:
-        if await should_block_unpaid_after_free_trial(phone):
+        if not in_crisis and await should_block_unpaid_after_free_trial(phone):
             if awaiting_stripe_confirmation.get(phone):
                 if _is_pricing_or_product_question(user_text):
                     await blooio_send_message(phone, pricing_inquiry_response(await promo_applies(phone)))
@@ -4380,7 +4416,7 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
 
         # Per-session message cap
         session_user_msgs = sum(1 for m in conversations[phone] if m["role"] == "user")
-        if session_user_msgs >= SESSION_MESSAGE_CAP:
+        if not in_crisis and session_user_msgs >= SESSION_MESSAGE_CAP:
             await asyncio.to_thread(
                 append_exchange, session_files[phone], user_name, user_text, SESSION_CAP_BLOCK_MESSAGE
             )
@@ -4388,10 +4424,10 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
             cancel_session_timeout(phone)
             await end_session(phone)
             return
-        if session_user_msgs == SESSION_CAP_WARNING_AT:
+        if not in_crisis and session_user_msgs == SESSION_CAP_WARNING_AT:
             await blooio_send_message(phone, SESSION_CAP_WARNING_MESSAGE)
 
-        in_ft = await in_first_free_trial_session(phone)
+        in_ft = not in_crisis and await in_first_free_trial_session(phone)
         if in_ft and phone not in free_trial_user_msg_count:
             disk_count = await billing_db.get_trial_msg_count(ph)
             if disk_count > 0:
@@ -4449,7 +4485,12 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
             await end_session(phone)
             return
 
-        if _is_service_inquiry(user_text):
+        if in_crisis:
+            # No contact card or welcome note; go straight to a real answer.
+            pending_first_message_opener.pop(phone, None)
+            awaiting_contact_save.pop(phone, None)
+
+        if not in_crisis and _is_service_inquiry(user_text):
             await blooio_send_message(phone, SERVICE_INQUIRY_RESPONSE)
             if not pending_first_message_opener.get(phone):
                 # Mid-session: answered, done. Don't generate a coaching response.
@@ -4586,11 +4627,16 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
         _cached_static_prompts[phone] = static_prompt
         start_cache_warming(phone)
 
-        relevant_frameworks = await select_frameworks_for_session(
+        relevant_frameworks = [] if in_crisis else await select_frameworks_for_session(
             session_profiles.get(phone, ""),
             user_text,
             conversations[phone],
         )
+        if crisis.CRISIS_FRAMEWORK in relevant_frameworks:
+            # The first check missed it but the framework index caught it.
+            await _mark_crisis(phone)
+            in_crisis = True
+            relevant_frameworks = []
         framework_context = (
             await asyncio.to_thread(load_frameworks, relevant_frameworks)
             if relevant_frameworks
@@ -4600,13 +4646,15 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
         system_blocks: list[dict] = [
             {"type": "text", "text": static_prompt, "cache_control": {"type": "ephemeral"}},
         ]
-        if framework_context:
+        if in_crisis:
+            system_blocks.append({"type": "text", "text": f"\n\n---\n\n{crisis.CRISIS_TURN_NOTE}"})
+        elif framework_context:
             system_blocks.append(
                 {"type": "text", "text": f"\n\n---\n\n## Relevant Frameworks\n\n{framework_context}"}
             )
 
         profile_client = client_names.get(phone, user_name)
-        if referral_nudge_prompt_allowed(phone, profile_client):
+        if not in_crisis and referral_nudge_prompt_allowed(phone, profile_client):
             system_blocks.append({"type": "text", "text": referral_nudge_system_instruction()})
 
         logger.info(
@@ -4640,7 +4688,10 @@ async def _fire_coaching_message(phone: str, user_name: str, user_text: str) -> 
                 )
         except Exception as e:
             logger.error("Anthropic API error: %s", e)
-            reply = "I'm having a little trouble right now. Give me a moment and try again."
+            reply = (
+                crisis.CRISIS_FALLBACK_REPLY if in_crisis
+                else "I'm having a little trouble right now. Give me a moment and try again."
+            )
 
         conversations[phone].append({"role": "assistant", "content": reply})
 
@@ -4774,14 +4825,80 @@ async def _fire_coaching_message_with_retry(phone: str, user_name: str, combined
             if attempt == 1:
                 await asyncio.sleep(COACHING_RETRY_DELAY_SEC)
     try:
-        await blooio_send_message(phone, COACHING_REPLY_FAILED_MESSAGE)
+        failed_text = crisis.CRISIS_FALLBACK_REPLY if await _in_crisis(phone) else COACHING_REPLY_FAILED_MESSAGE
+        await blooio_send_message(phone, failed_text)
     except Exception:
         logger.exception("Could not send the resend request to %s", _phone_key(phone))
+
+
+_crisis_flagged_at: dict[str, float] = {}  # phone hash -> time; billing_db keeps it across restarts
+
+
+async def _mark_crisis(phone: str) -> None:
+    ph = phone_to_hash(phone)
+    logger.warning("Crisis flag set for phone_key=%s", _phone_key(phone))
+    _crisis_flagged_at[ph] = time.time()
+    try:
+        await billing_db.mark_crisis(ph)
+    except Exception:
+        logger.exception("Could not save the crisis flag for phone_key=%s", _phone_key(phone))
+
+
+async def _in_crisis(phone: str) -> bool:
+    ph = phone_to_hash(phone)
+    if time.time() - _crisis_flagged_at.get(ph, 0) < crisis.CRISIS_WINDOW_SECONDS:
+        return True
+    try:
+        return await billing_db.in_recent_crisis(ph, crisis.CRISIS_WINDOW_SECONDS)
+    except Exception:
+        # A database problem must never stop ordinary messages from being answered.
+        logger.exception("Could not read the crisis flag for phone_key=%s", _phone_key(phone))
+        return False
+
+
+async def _clear_crisis(phone: str) -> None:
+    ph = phone_to_hash(phone)
+    _crisis_flagged_at.pop(ph, None)
+    try:
+        await billing_db.clear_crisis(ph)
+    except Exception:
+        logger.exception("Could not clear the crisis flag for phone_key=%s", _phone_key(phone))
+
+
+async def _crisis_intercept(phone: str, user_text: str) -> bool:
+    """True if this text must go straight to a real reply, past every shortcut and paywall."""
+    recent = [
+        m["content"] for m in conversations.get(phone, [])
+        if m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    if user_text != "[voice note]" and await crisis.is_crisis_message(
+        _claude_create, CLAUDE_HAIKU_MODEL, user_text, recent
+    ):
+        await _mark_crisis(phone)
+        awaiting_delete_confirmation.pop(phone, None)  # nothing here is a "yes, delete my data"
+        tanya_followup.cancel_all_followup_jobs_for_chat(phone)
+        return True
+    if not await _in_crisis(phone):
+        return False
+    # Flagged earlier: keep answering for real, but still honor a plain account request.
+    text = user_text.strip().lower()
+    return not (
+        awaiting_delete_confirmation.get(phone)
+        or any(t in text for t in CANCEL_TRIGGERS | DELETE_TRIGGERS)
+    )
 
 
 async def handle_inbound_message(phone: str, user_text: str) -> None:
     """Route one inbound iMessage from phone through the full Tanya logic."""
     phone = normalize_phone(phone)
+    # Must stay first: nothing else may answer a crisis text.
+    if await _crisis_intercept(phone, user_text):
+        if phone not in client_names:
+            client_names[phone] = await get_stripe_customer_name(phone)
+        last_activity[phone] = datetime.datetime.now()
+        await _queue_coaching_message(phone, client_names[phone], user_text)
+        return
+
     if re.search(r'https?://\S+|www\.\S+', user_text, re.IGNORECASE):
         await blooio_send_message(phone, LINK_RESPONSE)
         return
@@ -4946,6 +5063,11 @@ async def handle_inbound_message(phone: str, user_text: str) -> None:
         await blooio_send_message(phone, prompt)
         return
 
+    await _queue_coaching_message(phone, user_name, user_text)
+
+
+async def _queue_coaching_message(phone: str, user_name: str, user_text: str) -> None:
+    """Debounce this text with any others arriving now, then answer it with a coaching turn."""
     # If a Claude call is already in flight for this phone and started recently enough,
     # cancel it and fold its user text back into the pending buffer so the next fire
     # includes everything in one combined call.

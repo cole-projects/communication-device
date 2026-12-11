@@ -15,6 +15,7 @@ import asyncio
 import datetime
 import json
 import logging
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -89,6 +90,10 @@ async def init_db() -> None:
                 CREATE TABLE IF NOT EXISTS meta_leads (
                     phone_hash TEXT PRIMARY KEY,
                     sent_at    TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS crisis_flags (
+                    phone_hash TEXT PRIMARY KEY,
+                    flagged_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS ad_clicks (
                     code       TEXT PRIMARY KEY,
@@ -642,6 +647,34 @@ async def delete_monthly_usage(phone_hash: str) -> None:
     in the free trial rather than starting fresh."""
     async with _conn() as db:
         await db.execute("DELETE FROM monthly_usage WHERE phone_hash = ?", (phone_hash,))
+        await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Crisis flag (when a client last sent a message recognized as a crisis)
+# ---------------------------------------------------------------------------
+
+async def mark_crisis(phone_hash: str) -> None:
+    async with _conn() as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO crisis_flags (phone_hash, flagged_at) VALUES (?, ?)",
+            (phone_hash, time.time()),
+        )
+        await db.commit()
+
+
+async def in_recent_crisis(phone_hash: str, window_seconds: float) -> bool:
+    async with _conn() as db:
+        async with db.execute(
+            "SELECT flagged_at FROM crisis_flags WHERE phone_hash = ?", (phone_hash,)
+        ) as cur:
+            row = await cur.fetchone()
+    return row is not None and time.time() - row[0] < window_seconds
+
+
+async def clear_crisis(phone_hash: str) -> None:
+    async with _conn() as db:
+        await db.execute("DELETE FROM crisis_flags WHERE phone_hash = ?", (phone_hash,))
         await db.commit()
 
 

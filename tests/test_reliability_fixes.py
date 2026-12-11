@@ -54,6 +54,7 @@ async def _run_turns(gap_before_second: float, send_after: float) -> tuple[list[
          patch.object(tb, "blooio_typing_on", AsyncMock()), \
          patch.object(tb, "blooio_typing_off", AsyncMock()), \
          patch.object(tb, "_handle_at_monthly_cap", AsyncMock(return_value=False)), \
+         patch.object(tb, "_crisis_intercept", AsyncMock(return_value=False)), \
          patch.object(tb, "ai_detects_cancel_intent", AsyncMock(return_value=False)), \
          patch.object(tb, "ai_detects_delete_intent", AsyncMock(return_value=False)), \
          patch.object(tb.tanya_followup, "cancel_all_followup_jobs_for_chat", lambda *a, **k: None), \
@@ -145,6 +146,7 @@ async def _one_turn(fire_impl) -> list[str]:
          patch.object(tb, "blooio_typing_on", AsyncMock()), \
          patch.object(tb, "blooio_typing_off", AsyncMock()), \
          patch.object(tb, "_handle_at_monthly_cap", AsyncMock(return_value=False)), \
+         patch.object(tb, "_crisis_intercept", AsyncMock(return_value=False)), \
          patch.object(tb, "ai_detects_cancel_intent", AsyncMock(return_value=False)), \
          patch.object(tb, "ai_detects_delete_intent", AsyncMock(return_value=False)), \
          patch.object(tb.tanya_followup, "cancel_all_followup_jobs_for_chat", lambda *a, **k: None), \
