@@ -2,8 +2,8 @@
 Follow-up engine: persisted 48h timers (APScheduler + SQLite), mini-session state,
 and transport-agnostic outbound messaging via a send_message hook.
 
-V1 design: one follow-up per session only, starting at Session 2 (Session 1 / free trial
-never schedules follow-up). Timer cancels on any inbound message. New timer starts only
+V1 design: one follow-up per session, starting with the first one (free trial included), as long
+as the client sent at least tanya_bot.MIN_EXCHANGES_FOR_FOLLOWUP texts. Timer cancels on any inbound message. New timer starts only
 after the next session ends.
 Three outcomes after follow-up fires:
   (1) no response — no further action
@@ -49,7 +49,7 @@ import os as _os
 FU_INTERVAL_SEC = int(_os.getenv("FOLLOWUP_DELAY_SECONDS", "172800"))  # default 48 hours; override for testing
 FU_EXTRACTION_RETRY_SEC = int(_os.getenv("FOLLOWUP_EXTRACTION_RETRY_SECONDS", "300"))  # 5 min
 FU_EXTRACTION_MAX_RETRIES = int(_os.getenv("FOLLOWUP_EXTRACTION_MAX_RETRIES", "24"))  # ~2 hours
-MIN_SESSION_NUM_FOR_FOLLOWUP = 1
+MIN_SESSION_NUM_FOR_FOLLOWUP = 1  # every session qualifies
 
 
 def _phone_key(phone: str) -> str:
@@ -304,7 +304,7 @@ def ensure_follow_up_scheduled(
     """Schedule (or keep) one follow-up job per session — idempotent across finalize retries."""
     if session_num < MIN_SESSION_NUM_FOR_FOLLOWUP:
         logger.info(
-            "Follow-up not scheduled for phone_key=%s session %d — session 1 only",
+            "Follow-up not scheduled for phone_key=%s session %d — below minimum session",
             _phone_key(phone), session_num,
         )
         return
@@ -468,7 +468,7 @@ async def followup_job_fire(
 
     if session_num < MIN_SESSION_NUM_FOR_FOLLOWUP:
         logger.info(
-            "Follow-up skipped for phone_key=%s session %d — session 2+ only",
+            "Follow-up skipped for phone_key=%s session %d — below minimum session",
             _phone_key(phone), session_num,
         )
         return

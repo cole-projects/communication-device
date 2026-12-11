@@ -137,7 +137,7 @@ PRICE_CACHE_READ_PER_MTOK = float(os.getenv("ANTHROPIC_PRICE_CACHE_READ_PER_MTOK
 PRICE_CACHE_WRITE_PER_MTOK = float(os.getenv("ANTHROPIC_PRICE_CACHE_WRITE_PER_MTOK", "3.75"))
 
 SESSION_TIMEOUT_MINUTES = 60
-MIN_EXCHANGES_FOR_FOLLOWUP = 2
+MIN_EXCHANGES_FOR_FOLLOWUP = 2  # texts the client must send in a session, any session, to get a follow-up
 # Human-like pause before sending reply (anchor clock). Override via RESPONSE_DELAY_SECONDS in .env for quick tests (e.g. 3).
 try:
     RESPONSE_DELAY_SECONDS = float(os.getenv("RESPONSE_DELAY_SECONDS", "0"))
@@ -3549,6 +3549,18 @@ def cancel_session_timeout(phone: str) -> None:
         timeout_tasks[phone].cancel()
 
 
+def _client_text_count(history: list[dict]) -> int:
+    """How many texts the client sent. Texts sent close together are stored as one turn, split by a
+    blank line, so count the pieces. "end session" is a command, not a message."""
+    return sum(
+        1
+        for m in history
+        if m.get("role") == "user" and isinstance(m.get("content"), str)
+        for text in m["content"].split("\n\n")
+        if text.strip() and not is_session_end_message(text)
+    )
+
+
 async def _finalize_session_writes(
     phone: str,
     ph: str,
@@ -3617,12 +3629,11 @@ async def _finalize_session_writes(
             transcript_lines.append(f"{role}: {msg['content']}")
         transcript = "\n".join(transcript_lines)
 
-        user_turns = sum(1 for m in history if m["role"] == "user")
-        paid = await has_tanyatalk_access(phone)
+        client_texts = _client_text_count(history)
         if (
             session_path
             and session_num >= tanya_followup.MIN_SESSION_NUM_FOR_FOLLOWUP
-            and user_turns >= MIN_EXCHANGES_FOR_FOLLOWUP
+            and client_texts >= MIN_EXCHANGES_FOR_FOLLOWUP
             and not await _in_crisis(phone)
         ):
             ended_at = tanya_followup._session_ended_at_from_extraction(session_path)
@@ -3641,8 +3652,8 @@ async def _finalize_session_writes(
                 reason = "crisis"
             elif session_num < tanya_followup.MIN_SESSION_NUM_FOR_FOLLOWUP:
                 reason = f"session {session_num} below minimum"
-            elif user_turns < MIN_EXCHANGES_FOR_FOLLOWUP:
-                reason = f"{user_turns} user turns < {MIN_EXCHANGES_FOR_FOLLOWUP}"
+            elif client_texts < MIN_EXCHANGES_FOR_FOLLOWUP:
+                reason = f"{client_texts} client texts < {MIN_EXCHANGES_FOR_FOLLOWUP}"
             else:
                 reason = "unknown"
             logger.info(
