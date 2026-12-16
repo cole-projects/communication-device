@@ -190,6 +190,15 @@ def test_no_retry_after_something_was_sent() -> None:
     assert len(attempts) == 1 and sent == ["Soy Tanya!"], (attempts, sent)
 
 
+def test_finished_processes_are_collected() -> None:
+    # A finished child nobody waited on (a zombie) is collected; a pid that isn't ours is skipped.
+    proc = subprocess.Popen(["true"])
+    time.sleep(0.3)
+    assert tb._reap_zombies([proc.pid]) == 1
+    assert tb._reap_zombies([proc.pid]) == 0
+    assert tb._reap_zombies([1]) == 0
+
+
 def test_spanish_session_end() -> None:
     for phrase in ("terminar sesión", "Terminar sesion", "fin de la sesión", "por favor terminar sesión"):
         assert tb.is_session_end_message(phrase), phrase

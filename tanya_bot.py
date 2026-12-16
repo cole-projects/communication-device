@@ -5719,6 +5719,7 @@ def _resource_snapshot() -> dict:
     pids_max = _read_int("/sys/fs/cgroup/pids.max") or _read_int("/sys/fs/cgroup/pids/pids.max")
     procs = 0
     git_procs: list[tuple[int, float]] = []
+    zombies: list[tuple[int, float]] = []
     try:
         hz = os.sysconf("SC_CLK_TCK")
         uptime = float(Path("/proc/uptime").read_text().split()[0])
@@ -5727,12 +5728,14 @@ def _resource_snapshot() -> dict:
                 continue
             procs += 1
             try:
-                comm = Path(f"/proc/{entry}/comm").read_text().strip()
-                if not comm.startswith("git"):
-                    continue
                 fields = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
                 age = uptime - int(fields[19]) / hz  # starttime is field 22 overall
-                git_procs.append((int(entry), age))
+                if fields[0] == "Z":  # finished, but never collected by its parent
+                    zombies.append((int(entry), age))
+                    continue
+                comm = Path(f"/proc/{entry}/comm").read_text().strip()
+                if comm.startswith("git"):
+                    git_procs.append((int(entry), age))
             except Exception:
                 continue
     except Exception:
@@ -5743,7 +5746,27 @@ def _resource_snapshot() -> dict:
         "pids_current": pids_current,
         "pids_max": pids_max,
         "git_procs": git_procs,
+        "zombies": zombies,
     }
+
+
+def _reap_zombies(pids: list[int]) -> int:
+    """Collect finished processes left behind by git.
+
+    On Railway the bot runs as process 1 (the start command skips tini), so finished git helpers
+    are handed to the bot and pile up until the process limit is hit. Only zombies older than
+    10 minutes are passed in, so nothing a running command is still waiting on is touched.
+    """
+    reaped = 0
+    for pid in pids:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                reaped += 1
+        except ChildProcessError:
+            pass  # not our child; nothing we can do
+        except Exception:
+            pass
+    return reaped
 
 
 def _bot_is_busy() -> bool:
@@ -5764,11 +5787,14 @@ async def _resource_watchdog_loop() -> None:
                     os.kill(pid, _signal.SIGKILL)
                 except Exception:
                     pass
+            reaped = _reap_zombies([pid for pid, age in snap["zombies"] if age > 600])
             logger.info(
-                "Resources: threads=%d procs=%d pids=%s/%s git=%d killed_stuck_git=%d",
+                "Resources: threads=%d procs=%d pids=%s/%s git=%d killed_stuck_git=%d zombies=%d reaped=%d",
                 snap["threads"], snap["procs"], snap["pids_current"], snap["pids_max"],
-                len(snap["git_procs"]), len(stuck),
+                len(snap["git_procs"]), len(stuck), len(snap["zombies"]), reaped,
             )
+            if reaped:
+                snap = await asyncio.to_thread(_resource_snapshot)
             if snap["pids_current"] and snap["pids_max"]:
                 over = snap["pids_current"] >= RESOURCE_RESTART_FRACTION * snap["pids_max"]
             else:
@@ -5849,8 +5875,11 @@ def main() -> None:
     finally:
         release_single_instance_lock()
     if _restart_requested:
-        # Non-zero exit so Railway's restart policy brings the bot straight back up.
-        raise SystemExit(1)
+        # Non-zero exit so Railway's restart policy brings the bot straight back up. os._exit so a
+        # leftover background thread can't keep a shut-down bot alive with nothing listening.
+        logger.error("Exiting with code 1 so Railway restarts the bot")
+        logging.shutdown()
+        os._exit(1)
 
 
 if __name__ == "__main__":
