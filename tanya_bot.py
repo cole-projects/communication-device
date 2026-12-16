@@ -171,7 +171,9 @@ def _build_vcard(phone: str) -> str:
         "N:;TanyaTalk;;;",
         f"TEL;TYPE=CELL:{phone}",
         photo_field,
-        "NOTE:The conversation that changes your day. Add this contact for TanyaTalk.",
+        # "\n" in a vCard NOTE is a line break on the phone.
+        "NOTE:The conversation that changes your day. Add this contact for TanyaTalk.\\n\\n"
+        "Text \"end session\" when you're ready to end a session.",
         "END:VCARD",
         "",
     ]
