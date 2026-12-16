@@ -2690,10 +2690,27 @@ def _dequeue_pending_finalize(ph: str, session_num: int, session_label: str | No
         _save_pending_finalizes(jobs)
 
 
+_PROFILE_SESSION_MARKER_RE = re.compile(r"<!-- profile-updated-through-session: (\d+) -->")
+
+
+def _with_profile_session_marker(profile: str, session_num: int) -> str:
+    """Stamp the profile with the session it now covers (replacing any older stamp)."""
+    body = _PROFILE_SESSION_MARKER_RE.sub("", profile).rstrip()
+    return f"{body}\n\n<!-- profile-updated-through-session: {session_num} -->\n"
+
+
 def _profile_includes_session(profile: str, session_num: int, session_label: str | None = None) -> bool:
+    """True only when the profile was really updated for this session.
+
+    Uses the stamp the bot writes after each update. Older profiles without a stamp count only
+    an exact Sessions-table link ("Session 22|"). A plain mention such as "If this recurs in
+    Session 22" used to count, which silently skipped the whole update (Dec 15, client 4308).
+    """
+    stamps = [int(n) for n in _PROFILE_SESSION_MARKER_RE.findall(profile)]
     label = session_label or str(session_num)
-    # Accept wikilink format (Session 2|...) or plain mention (Session 2) anywhere in profile
-    return f"Session {label}|" in profile or f"Session {label}" in profile
+    if stamps and label == str(session_num):
+        return max(stamps) >= session_num
+    return re.search(rf"Session {re.escape(label)}\|", profile) is not None
 
 
 
@@ -2975,6 +2992,8 @@ Return ONLY the completed profile markdown — nothing else."""
         )
         updated_profile = response.content[0].text.strip()
         updated_profile = cap_profile_sessions(updated_profile)
+        if display == str(session_num):
+            updated_profile = _with_profile_session_marker(updated_profile, session_num)
         await asyncio.to_thread(_write_path_utf8, profile_path_for(phone_hash), updated_profile)
         logger.info("Profile updated for hash %s (session %s)", phone_hash[:12], display)
     except Exception as e:

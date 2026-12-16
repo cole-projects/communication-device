@@ -199,6 +199,38 @@ def test_finished_processes_are_collected() -> None:
     assert tb._reap_zombies([1]) == 0
 
 
+def test_profile_session_check_ignores_plain_mentions() -> None:
+    # The Dec 15 bug: a note looking ahead to Session 22 made the bot skip that session's update.
+    note = "- If this recurs in Session 22, worth naming gently."
+    assert not tb._profile_includes_session(note, 22)
+    assert not tb._profile_includes_session("| 2026-11-21 | x | [[a/Session 21|Session 21]] |", 2)
+    assert tb._profile_includes_session("| 2026-12-15 | x | [[a/Session 22|Session 22]] |", 22)
+    stamped = tb._with_profile_session_marker(note, 22)
+    assert tb._profile_includes_session(stamped, 22)
+    assert not tb._profile_includes_session(stamped, 23)
+    restamped = tb._with_profile_session_marker(stamped, 23)
+    assert restamped.count("profile-updated-through-session") == 1
+    assert tb._profile_includes_session(restamped, 23)
+
+
+def test_profile_update_writes_session_stamp() -> None:
+    written: dict = {}
+
+    class FakeResp:
+        content = [type("B", (), {"text": "# Client Profile\n\n- Talked about her."})()]
+
+    async def fake_create(**kwargs):
+        return FakeResp()
+
+    history = [{"role": "user", "content": "No response from her yet"},
+               {"role": "assistant", "content": "Remind me where things landed with her?"}]
+    with patch.object(tb, "_claude_create", fake_create), \
+         patch.object(tb, "load_client_profile", lambda ph: "# Client Profile"), \
+         patch.object(tb, "_write_path_utf8", lambda path, text: written.update(text=text)):
+        asyncio.run(tb.update_client_profile("abc123", "Client", 23, history))
+    assert tb._profile_includes_session(written["text"], 23), written
+
+
 def test_spanish_session_end() -> None:
     for phrase in ("terminar sesión", "Terminar sesion", "fin de la sesión", "por favor terminar sesión"):
         assert tb.is_session_end_message(phrase), phrase
